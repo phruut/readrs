@@ -18,11 +18,11 @@ import os
 
 import pytest
 
-faster_paddle = pytest.importorskip("faster_paddle")
+readrs = pytest.importorskip("readrs")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = os.path.join(HERE, "fixtures", "document.png")
-BACKENDS = tuple(getattr(faster_paddle, "__backends__", ("ort",)))
+BACKENDS = tuple(getattr(readrs, "__backends__", ("ort",)))
 IR_DIR = os.environ.get("OV_IR_DIR")
 HAS_LOCAL_IR = bool(IR_DIR) and os.path.isfile(os.path.join(IR_DIR, "tiny", "det.xml"))
 requires_ov_weights = pytest.mark.skipif(
@@ -38,18 +38,18 @@ def _small():
 
 def _ov_engine(**kw):
     # no error-substring skipping: availability is enforced by the marker
-    return faster_paddle.OcrEngine(backend="ov", **kw)
+    return readrs.OcrEngine(backend="ov", **kw)
 
 
 def test_unknown_backend_rejected():
     with pytest.raises(ValueError):
-        faster_paddle.OcrEngine(backend="nope")
+        readrs.OcrEngine(backend="nope")
 
 
 @pytest.mark.skipif("ov" in BACKENDS, reason="build includes the OpenVINO backend")
 def test_ov_request_on_ort_only_build_errors():
     with pytest.raises(RuntimeError, match="openvino-backend"):
-        faster_paddle.OcrEngine(backend="ov")
+        readrs.OcrEngine(backend="ov")
 
 
 @requires_ov_weights
@@ -90,10 +90,10 @@ def test_ov_deterministic():
 
 @requires_ov_weights
 def test_ov_ir_dir_is_the_default_local_dir(monkeypatch, tmp_path):
-    # OV_IR_DIR beats the FASTER_PADDLE_MODEL_DIR fallback: with both set, the
+    # OV_IR_DIR beats the READRS_MODEL_DIR fallback: with both set, the
     # IR directory is the resolved model_dir and no download happens
     monkeypatch.setenv("OV_IR_DIR", IR_DIR)
-    monkeypatch.setenv("FASTER_PADDLE_MODEL_DIR", str(tmp_path))
+    monkeypatch.setenv("READRS_MODEL_DIR", str(tmp_path))
     eng = _ov_engine(model_size="tiny")
     assert eng.config["model_dir"] == IR_DIR
     assert (eng.config["det_source"], eng.config["rec_source"]) == ("local", "local")
@@ -114,6 +114,6 @@ def test_ov_only_wheel_has_no_ort():
     if "ort" in BACKENDS:
         pytest.skip("build also carries ONNX Runtime (local A/B build)")
     with pytest.raises(RuntimeError, match="OpenVINO-only"):
-        faster_paddle.OcrEngine(backend="ort")
-    assert "OpenVINO" in faster_paddle.__runtime_build__
-    assert faster_paddle.OcrEngine().config["backend"] == "ov"
+        readrs.OcrEngine(backend="ort")
+    assert "OpenVINO" in readrs.__runtime_build__
+    assert readrs.OcrEngine().config["backend"] == "ov"

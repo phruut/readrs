@@ -12,7 +12,7 @@ import statistics
 import time
 from pathlib import Path
 
-import faster_paddle
+import readrs
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -70,7 +70,7 @@ def main():
     for model in ("tiny", "small"):
         kw = {k: v for k, v in vars(args).items() if k in ("rec_min_width", "det_min_side") and v is not None}
         t = time.perf_counter()
-        engine = faster_paddle.OcrEngine(model_size=model, **kw)
+        engine = readrs.OcrEngine(model_size=model, **kw)
         init_ms = (time.perf_counter() - t) * 1000
         for name, image, expected in data:
             engine.ocr(image)
@@ -80,8 +80,8 @@ def main():
                 result = engine.ocr(image)
                 times.append((time.perf_counter() - t) * 1000)
             print(json.dumps(dict(model=model, case=name, init_ms=init_ms,
-                package_version=faster_paddle.__version__,
-                runtime_build=getattr(faster_paddle, "__runtime_build__", None),
+                package_version=readrs.__version__,
+                runtime_build=getattr(readrs, "__runtime_build__", None),
                 config=getattr(engine, "config", kw), median_ms=statistics.median(times), times_ms=times,
                 token_recall=token_recall(expected, result["text"]), result=result)), flush=True)
         del engine

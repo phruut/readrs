@@ -4,7 +4,7 @@ import json
 import statistics
 import time
 
-import faster_paddle
+import readrs
 from validate_cpu import corpus
 
 
@@ -21,7 +21,7 @@ def main():
     selected = [(name, image) for name, image, _ in corpus(args.font)
                 if name in ("screenshot", "sparse", "long-line")]
     for size in ("tiny", "small"):
-        e = faster_paddle.OcrEngine(model_size=size)
+        e = readrs.OcrEngine(model_size=size)
         for case, image in selected:
             inputs = [image] * args.images
             e.ocr_batch(inputs)

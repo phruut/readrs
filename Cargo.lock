@@ -307,26 +307,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "faster_paddle"
-version = "1.2.2"
-dependencies = [
- "base64",
- "dirs",
- "image",
- "imageproc",
- "num_cpus",
- "numpy",
- "openvino",
- "openvino-sys",
- "ort",
- "pyo3",
- "rayon",
- "serde",
- "serde_json",
- "ureq 2.12.1",
-]
-
-[[package]]
 name = "fax"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1215,6 +1195,26 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+]
+
+[[package]]
+name = "readrs"
+version = "2.0.0"
+dependencies = [
+ "base64",
+ "dirs",
+ "image",
+ "imageproc",
+ "num_cpus",
+ "numpy",
+ "openvino",
+ "openvino-sys",
+ "ort",
+ "pyo3",
+ "rayon",
+ "serde",
+ "serde_json",
+ "ureq 2.12.1",
 ]
 
 [[package]]

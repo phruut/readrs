@@ -1,7 +1,7 @@
 # Development
 
 Pipeline internals, building from source, tests, and benchmarks. For measured
-optimization history see [PERFORMANCE_CHANGES.md](PERFORMANCE_CHANGES.md).
+optimization history see [performance.md](performance.md).
 
 ## How it works
 
@@ -51,7 +51,7 @@ extension on Windows).
 ### Building the OpenVINO wheel
 
 The OpenVINO wheel ships under a separate distribution name
-(`faster-paddle-openvino`) with `backend="ov"`, so both wheels can coexist as
+(`readrs-openvino`) with `backend="ov"`, so both wheels can coexist as
 release assets. It is built with `--no-default-features` (which drops the
 `ort-backend` default) and `--features openvino-backend`, with the OpenVINO
 native libs available at build time:
@@ -60,7 +60,7 @@ native libs available at build time:
 # one-time: pip install "openvino==2026.4.1" libclang  (pins in CI: OV_VERSION)
 # then point the build at its libs (here: the pip layout):
 #   $env:OV_LIB_DIR='<python>/Lib/site-packages/openvino/libs'
-sed -i 's/^name = "faster-paddle"$/name = "faster-paddle-openvino"/' pyproject.toml
+sed -i 's/^name = "readrs"$/name = "readrs-openvino"/' pyproject.toml
 maturin build --release --no-default-features --features openvino-backend
 ```
 

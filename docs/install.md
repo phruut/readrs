@@ -1,0 +1,121 @@
+# Install
+
+readrs is published as prebuilt wheels on GitHub. There are no PyPI releases.
+Each release attaches the wheels. The model weights live in a separate pinned
+release, `models-v1`, and download on first use.
+
+## Pick a wheel
+
+Two distributions are built from the same code:
+
+| wheel | runtime | download | platforms |
+|---|---|---|---|
+| `readrs-<version>-...whl` | ONNX Runtime | about 9 MB | Linux x86-64, Linux arm64, Windows x64, macOS arm64 |
+| `readrs_openvino-<version>-...whl` | OpenVINO | about 20 MB (65 MB installed) | Linux x86-64, Windows x64, macOS arm64 |
+
+Both need a 64-bit CPU. The ONNX Runtime wheel is the default: it has the
+smallest download and works on every listed platform. The OpenVINO wheel
+bundles the OpenVINO CPU runtime; pick it if you want to test lower latency on
+your CPU. It is not faster on every CPU.
+
+Platform coverage:
+
+| platform | ONNX Runtime | OpenVINO | notes |
+|---|---|---|---|
+| Linux x86-64 | yes | yes | glibc 2.34+ (`manylinux_2_34`) |
+| Linux arm64 | yes | no | glibc 2.28+ (`manylinux_2_28`); no PyPI OpenVINO wheel |
+| Windows x64 | yes | yes | |
+| macOS arm64 | yes | yes | Apple silicon |
+| macOS x86-64 | no | no | |
+| Windows arm64 | no | no | |
+
+The `manylinux` tags are glibc floors: the x86-64 wheel needs glibc 2.34 or
+newer, and the arm64 wheel needs 2.28 or newer.
+
+## Install a release
+
+1. Open the [releases page](https://github.com/phruut/readrs/releases).
+2. Pick a release and the wheel for your platform and runtime.
+3. Copy the file URL. Release assets are version-pinned and stay in place.
+4. Install it:
+
+```bash
+uv pip install <wheel-file>
+# or
+pip install <wheel-file>
+```
+
+Both wheels are self-contained: no `onnxruntime` or `openvino` Python package,
+no `PATH` setup, no second install. ONNX Runtime is statically linked into the
+extension. The OpenVINO wheel carries its own CPU runtime beside the extension.
+
+## Which backend runs
+
+The wheel decides the default. The ONNX Runtime wheel runs ONNX Runtime; the
+OpenVINO wheel runs OpenVINO. `readrs.__backends__` lists the runtimes a build
+contains. A local build with both can choose with `OcrEngine(backend="ov")`; a
+wheel built with one backend rejects the other with a clear error.
+`engine.config["backend"]` reports the runtime in use.
+
+## ONNX Runtime vs OpenVINO
+
+Local A/B probes measured OpenVINO 20-70% faster end to end on the `small` and
+`medium` models (`tiny` roughly tied). The difference comes with minor numeric
+drift: about 1 px box shifts and occasional character flips on fragile lines,
+the same kind of difference seen between ONNX Runtime and PaddlePaddle.
+Labeled-corpus recall was unchanged in those probes.
+
+These OpenVINO numbers are unverified in this repository: the raw probes were
+not kept, and the committed benchmark harnesses run ONNX Runtime only. Treat the
+range as a direction, not a guarantee. Run `benchmarks/cpu_latency.py` on your
+own CPU before choosing.
+
+The ONNX Runtime build links ONNX Runtime 1.28.0. `readrs.__runtime_build__`
+reports the linked runtime.
+
+## Models and offline use
+
+The code-only wheel downloads a model size on first use and caches it. To stay
+fully offline, put the files in a local folder and pass `model_dir`, or set
+`READRS_MODEL_DIR`.
+
+ONNX layout:
+
+```
+{model_dir}/{tiny,small,medium}/det.onnx
+{model_dir}/{tiny,small,medium}/rec.onnx
+```
+
+OpenVINO layout:
+
+```
+{model_dir}/{tiny,small,medium}/det.xml
+{model_dir}/{tiny,small,medium}/det.bin
+{model_dir}/{tiny,small,medium}/rec.xml
+{model_dir}/{tiny,small,medium}/rec.bin
+```
+
+An optional `char_dict.json` in a size folder replaces the built-in character
+dictionary for that size. Local files win over bundled, cached and downloaded
+weights. For OpenVINO, an explicit `model_dir` beats `OV_IR_DIR`, which beats
+`READRS_MODEL_DIR`.
+
+The default cache is `.../readrs/v<version>` under the OS cache folder.
+`cache_dir` or `READRS_CACHE_DIR` changes the root; an override is unversioned
+so upgrades reuse the files. `engine.config` reports `det_source` and
+`rec_source` (`local`, `bundled`, `cached` or `downloaded`), the resolved
+`model_dir`, and the resolved `cache_dir`.
+
+To embed weights, build with `--features bundled-tiny`, `bundled-small`,
+`bundled-medium` or `bundled-all`. See
+[development.md](development.md#building-from-source).
+
+## Upgrading from faster-paddle
+
+2.0 renames the Python distribution and module to `readrs`. The old
+`faster_paddle` import no longer works. The environment variables are now
+`READRS_MODEL_DIR`, `READRS_CACHE_DIR` and `READRS_RELEASE_BASE`; the old
+`FASTER_PADDLE_*` names are ignored. The cache moved from
+`.../faster_paddle/` to `.../readrs/`, so the first run downloads the weights
+again unless you pass `model_dir`. Wheels from 1.x remain available on their
+release pages under their old names.

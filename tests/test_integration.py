@@ -1,10 +1,10 @@
-"""Integration tests for faster_paddle.
+"""Integration tests for readrs.
 
 Self-contained — uses the bundled fixture image under tests/fixtures/.
 
-    pip install pytest pillow && pytest faster_paddle/tests -q
+    pip install pytest pillow && pytest tests -q
 or directly:
-    python faster_paddle/tests/test_integration.py
+    python tests/test_integration.py
 """
 import functools
 import http.server
@@ -15,8 +15,8 @@ import shutil
 import threading
 import time
 
-import faster_paddle
 import pytest
+import readrs
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -26,9 +26,9 @@ MODELS_DIR = os.path.abspath(os.path.join(HERE, "..", "models"))
 # in src/lib.rs (the weight release is shared by every library version).
 MODELS_TAG = "models-v1"
 
-# Wheels ship exactly one backend: "ort" (default) or "ov" (faster-paddle-openvino).
+# Wheels ship exactly one backend: "ort" (default) or "ov" (readrs-openvino).
 # Older builds predate the module attribute and always include ORT.
-BACKENDS = tuple(getattr(faster_paddle, "__backends__", ("ort",)))
+BACKENDS = tuple(getattr(readrs, "__backends__", ("ort",)))
 requires_ort = pytest.mark.skipif(
     "ort" not in BACKENDS, reason="this wheel has no ONNX Runtime backend"
 )
@@ -42,7 +42,7 @@ def _small():
 @requires_ort
 def test_bundled_runtime():
     # Verify the linked native runtime, not just the Rust crate/package version.
-    assert "1.28.0" in faster_paddle.__runtime_build__
+    assert "1.28.0" in readrs.__runtime_build__
 
 
 def _big():
@@ -54,7 +54,7 @@ def _big():
 
 
 def test_result_shape():
-    r = faster_paddle.OcrEngine().ocr(_small())
+    r = readrs.OcrEngine().ocr(_small())
     assert set(r.keys()) == {"text", "structured_text", "bounds"}
     assert len(r["bounds"]) > 50
     b = next(iter(r["bounds"].values()))
@@ -62,7 +62,7 @@ def test_result_shape():
 
 
 def test_known_text_detected():
-    r = faster_paddle.OcrEngine().ocr(_small())
+    r = readrs.OcrEngine().ocr(_small())
     norm = "".join(ch for ch in r["text"].upper() if ch.isalnum())
     assert "INFRAESTRUTURA" in norm
     assert "IPCMAPSMUNICIPIO" in norm
@@ -74,7 +74,7 @@ def test_rec_pool_is_deterministic():
 
     def run(pool):
         os.environ["REC_POOL"] = str(pool)
-        r = faster_paddle.OcrEngine().ocr(data)
+        r = readrs.OcrEngine().ocr(data)
         return [(b["topLeftCoord"], b["bottomRightCoord"], b["text"]) for b in r["bounds"].values()]
 
     try:
@@ -88,7 +88,7 @@ def test_bounds_in_original_coords_after_resize():
     """With resize=True the engine works on a smaller image, but bounds must be
     mapped back to the ORIGINAL image coordinate space (not the resized one)."""
     data = _big()
-    eng = faster_paddle.OcrEngine()
+    eng = readrs.OcrEngine()
 
     def max_xy(**kw):
         r = eng.ocr(data, **kw)
@@ -105,7 +105,7 @@ def test_bounds_in_original_coords_after_resize():
 
 def test_preprocessing_options_run():
     data = _small()
-    eng = faster_paddle.OcrEngine()
+    eng = readrs.OcrEngine()
     for kw in (
         {"resize": True},
         {"denoise": True},
@@ -119,11 +119,11 @@ def test_preprocessing_options_run():
 
 def test_prepare_returns_image_bytes():
     data = _small()
-    eng = faster_paddle.OcrEngine()
+    eng = readrs.OcrEngine()
 
     # all options off -> original bytes returned unchanged
     assert eng.prepare(data) == data
-    assert faster_paddle.prepare(data) == data
+    assert readrs.prepare(data) == data
 
     # resize -> a decodable (color) PNG
     p = eng.prepare(data, resize=True)
@@ -152,7 +152,7 @@ def test_latency_smoke():
     # Gross smoke limit only; compare benchmark JSONL on the same hardware for
     # meaningful performance regression measurements.
     data = _big()
-    eng = faster_paddle.OcrEngine()
+    eng = readrs.OcrEngine()
     eng.ocr(data)  # warm up
     times = []
     for _ in range(3):
@@ -172,18 +172,18 @@ def test_batch_matches_single_and_preserves_order():
     crop.save(cropped, format="PNG")
     inputs = [_small(), blank.getvalue(), cropped.getvalue(), _small(), blank.getvalue()]
     for size in ("tiny", "small"):
-        eng = faster_paddle.OcrEngine(model_size=size, threads=2)
+        eng = readrs.OcrEngine(model_size=size, threads=2)
         expected = [eng.ocr(x) for x in inputs]
         assert eng.ocr_batch(inputs, batch_size=3) == expected
         assert eng.ocr_batch(inputs[:2], batch_size=1) == expected[:2]
         assert eng.ocr_batch([]) == []
         # Exercise reused input buffers across shapes and then a single call.
         assert eng.ocr(inputs[0]) == expected[0]
-    assert faster_paddle.ocr_batch([]) == []
+    assert readrs.ocr_batch([]) == []
 
 
 def test_batch_preprocessing_maps_each_image_separately():
-    eng = faster_paddle.OcrEngine(threads=2)
+    eng = readrs.OcrEngine(threads=2)
     data = [_small(), _big()]
     expected = [eng.ocr(b, resize=True) for b in data]
     assert eng.ocr_batch(data, resize=True) == expected
@@ -193,12 +193,12 @@ def test_invalid_options_and_batch_errors():
     for kw in ({"threads": 0}, {"rec_batch": 0}, {"det_max_side": 16},
                {"det_min_side": -1}, {"rec_min_width": 32}):
         with pytest.raises(ValueError):
-            faster_paddle.OcrEngine(**kw)
-    eng = faster_paddle.OcrEngine(threads=2)
+            readrs.OcrEngine(**kw)
+    eng = readrs.OcrEngine(threads=2)
     with pytest.raises(ValueError):
         eng.ocr_batch([], batch_size=0)
     with pytest.raises(ValueError):
-        faster_paddle.ocr_batch([], batch_size=0)
+        readrs.ocr_batch([], batch_size=0)
     with pytest.raises(RuntimeError, match="image 1"):
         eng.ocr_batch([_small(), b"invalid"], batch_size=1)
     assert eng.ocr(_small())["bounds"]  # an error must not poison the engine
@@ -208,7 +208,7 @@ def test_invalid_options_and_batch_errors():
 def test_resolved_cpu_budget_and_batch_cap():
     from unittest.mock import patch
     with patch.dict(os.environ, {"REC_POOL": "100", "OCR_DET_THREADS": "100", "RAYON_NUM_THREADS": "100"}):
-        eng = faster_paddle.OcrEngine(threads=2, rec_batch=3)
+        eng = readrs.OcrEngine(threads=2, rec_batch=3)
         cfg = eng.config
         assert cfg["threads"] == 2
         assert cfg["det_threads"] <= 2
@@ -216,7 +216,7 @@ def test_resolved_cpu_budget_and_batch_cap():
         assert cfg["rayon_threads"] <= 2
         assert cfg["rec_batch"] == 3
     with patch.dict(os.environ, {"OCR_THREADS": "1"}):
-        assert faster_paddle.OcrEngine().config["threads"] == 1
+        assert readrs.OcrEngine().config["threads"] == 1
 
 
 def test_affinity_is_respected():
@@ -227,8 +227,8 @@ def test_affinity_is_respected():
     code = """
 import os
 os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
-import faster_paddle
-c = faster_paddle.OcrEngine().config
+import readrs
+c = readrs.OcrEngine().config
 assert c['threads'] == c['det_threads'] == c['rec_workers'] == c['rayon_threads'] == 1, c
 """
     env = {k: v for k, v in os.environ.items() if not k.startswith(("OCR_", "REC_", "RAYON_"))}
@@ -237,7 +237,7 @@ assert c['threads'] == c['det_threads'] == c['rec_workers'] == c['rayon_threads'
 
 def test_concurrent_calls_are_safe():
     from concurrent.futures import ThreadPoolExecutor
-    eng = faster_paddle.OcrEngine(threads=2)
+    eng = readrs.OcrEngine(threads=2)
     image = _small()
     expected = eng.ocr(image)
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -253,7 +253,7 @@ def test_short_labels_with_model_specific_padding():
     data = open(os.path.join(HERE, "fixtures", "labels.png"), "rb").read()
     labels = "A B C X Y Z 1 2 3 4 5 6 7 8 9 0 RF RE OK ID Yes No SIM NAO CEP ZIP ABC 123 USD EUR R$ 42"
     for size, width in (("tiny", 64), ("small", 96)):
-        eng = faster_paddle.OcrEngine(model_size=size, threads=2)
+        eng = readrs.OcrEngine(model_size=size, threads=2)
         assert eng.config["rec_min_width"] == width
         assert Counter(eng.ocr(data)["text"].split()) == Counter(labels.split())
 
@@ -266,7 +266,7 @@ def test_ocr_batch_text_score_keeps_pages_aligned():
     catches a page stealing from a non-adjacent page."""
     doc = _small()
     labels = open(os.path.join(HERE, "fixtures", "labels.png"), "rb").read()
-    eng = faster_paddle.OcrEngine(model_size="tiny", threads=2, text_score=0.5)
+    eng = readrs.OcrEngine(model_size="tiny", threads=2, text_score=0.5)
 
     texts = lambda r: [b["text"] for b in r["bounds"].values()]
     doc_single, label_single = texts(eng.ocr(doc)), texts(eng.ocr(labels))
@@ -288,7 +288,7 @@ def test_sparse_wide_jobs_match_batch_text_and_boxes():
     data = open(os.path.join(HERE, "fixtures", "long-line.png"), "rb").read()
     signature = lambda r: [(b["topLeftCoord"], b["bottomRightCoord"], b["text"]) for b in r["bounds"].values()]
     for size in ("tiny", "small"):
-        eng = faster_paddle.OcrEngine(model_size=size, threads=4)
+        eng = readrs.OcrEngine(model_size=size, threads=4)
         expected = signature(eng.ocr(data))
         assert expected
         assert list(map(signature, eng.ocr_batch([data] * 3))) == [expected] * 3
@@ -303,9 +303,9 @@ def _signature(r):
 def test_det_defaults_match_explicit():
     data = _small()
     for size, box in (("tiny", 0.40), ("small", 0.45)):
-        default = _signature(faster_paddle.OcrEngine(model_size=size, threads=2).ocr(data))
+        default = _signature(readrs.OcrEngine(model_size=size, threads=2).ocr(data))
         explicit = _signature(
-            faster_paddle.OcrEngine(
+            readrs.OcrEngine(
                 model_size=size, threads=2,
                 det_thresh=0.2, det_box_thresh=box, det_unclip_ratio=1.4,
                 det_max_candidates=3000, text_score=0.0,
@@ -317,8 +317,8 @@ def test_det_defaults_match_explicit():
 
 def test_det_knobs_shift_output():
     data = _small()
-    eng_default = faster_paddle.OcrEngine(model_size="tiny", threads=2)
-    eng_custom = faster_paddle.OcrEngine(
+    eng_default = readrs.OcrEngine(model_size="tiny", threads=2)
+    eng_custom = readrs.OcrEngine(
         model_size="tiny", threads=2,
         det_thresh=0.3, det_box_thresh=0.5, det_unclip_ratio=1.6,
         det_max_candidates=1000, text_score=0.5,
@@ -327,7 +327,7 @@ def test_det_knobs_shift_output():
 
 
 def test_det_config_round_trips():
-    eng = faster_paddle.OcrEngine(
+    eng = readrs.OcrEngine(
         model_size="tiny", threads=2,
         det_thresh=0.3, det_box_thresh=0.5, det_unclip_ratio=1.6,
         det_max_candidates=1000, text_score=0.5,
@@ -338,7 +338,7 @@ def test_det_config_round_trips():
     assert cfg["det_unclip_ratio"] == pytest.approx(1.6)
     assert cfg["det_max_candidates"] == 1000
     assert cfg["text_score"] == pytest.approx(0.5)
-    defaults = faster_paddle.OcrEngine(model_size="tiny", threads=2).config
+    defaults = readrs.OcrEngine(model_size="tiny", threads=2).config
     assert defaults["det_thresh"] == pytest.approx(0.2)
     assert defaults["det_box_thresh"] == pytest.approx(0.40)
     assert defaults["det_unclip_ratio"] == pytest.approx(1.4)
@@ -353,7 +353,7 @@ def test_det_invalid_values():
                {"det_max_candidates": 0}, {"det_max_candidates": 10001},
                {"text_score": -0.1}, {"text_score": 1.5}):
         with pytest.raises(ValueError):
-            faster_paddle.OcrEngine(**kw)
+            readrs.OcrEngine(**kw)
 
 
 def test_det_batch_respects_knobs():
@@ -368,8 +368,8 @@ def test_det_batch_respects_knobs():
         "det_max_candidates": 1000,
         "text_score": 0.5,
     }
-    eng = faster_paddle.OcrEngine(model_size="tiny", threads=2, **knobs)
-    default = faster_paddle.OcrEngine(model_size="tiny", threads=2)
+    eng = readrs.OcrEngine(model_size="tiny", threads=2, **knobs)
+    default = readrs.OcrEngine(model_size="tiny", threads=2)
     assert _signature(eng.ocr(data)) != _signature(default.ocr(data))
     assert _signature(eng.ocr_batch([data, data])[0]) != _signature(
         default.ocr_batch([data, data])[0]
@@ -378,8 +378,8 @@ def test_det_batch_respects_knobs():
 
 def test_det_max_candidates_limits_boxes():
     data = _small()
-    full = faster_paddle.OcrEngine(model_size="tiny", threads=2).ocr(data)
-    tiny = faster_paddle.OcrEngine(
+    full = readrs.OcrEngine(model_size="tiny", threads=2).ocr(data)
+    tiny = readrs.OcrEngine(
         model_size="tiny", threads=2, det_max_candidates=10,
     ).ocr(data)
     assert len(tiny["bounds"]) <= 10
@@ -388,8 +388,8 @@ def test_det_max_candidates_limits_boxes():
 
 def test_text_score_filters_low_conf():
     data = _small()
-    full = faster_paddle.OcrEngine(model_size="tiny", threads=2).ocr(data)
-    filtered = faster_paddle.OcrEngine(
+    full = readrs.OcrEngine(model_size="tiny", threads=2).ocr(data)
+    filtered = readrs.OcrEngine(
         model_size="tiny", threads=2, text_score=0.5,
     ).ocr(data)
     assert len(filtered["bounds"]) <= len(full["bounds"])
@@ -401,11 +401,11 @@ def test_text_score_filters_low_conf():
 
 def test_det_use_dilation_config_and_batch():
     data = _small()
-    default = faster_paddle.OcrEngine(model_size="tiny", threads=2)
+    default = readrs.OcrEngine(model_size="tiny", threads=2)
     assert default.config["det_use_dilation"] == 0
-    explicit = faster_paddle.OcrEngine(model_size="tiny", threads=2, det_use_dilation=False)
+    explicit = readrs.OcrEngine(model_size="tiny", threads=2, det_use_dilation=False)
     assert _signature(explicit.ocr(data)) == _signature(default.ocr(data))
-    eng = faster_paddle.OcrEngine(model_size="tiny", threads=2, det_use_dilation=True)
+    eng = readrs.OcrEngine(model_size="tiny", threads=2, det_use_dilation=True)
     assert eng.config["det_use_dilation"] == 1
     expected = eng.ocr(data)
     assert expected["bounds"]
@@ -427,7 +427,7 @@ def test_det_use_dilation_config_and_batch():
 )
 def test_knob_env_overrides_default(monkeypatch, env, value, key, expected):
     monkeypatch.setenv(env, value)
-    cfg = faster_paddle.OcrEngine(model_size="tiny", threads=2).config
+    cfg = readrs.OcrEngine(model_size="tiny", threads=2).config
     assert cfg[key] == pytest.approx(expected)
 
 
@@ -437,7 +437,7 @@ def test_explicit_knobs_beat_env(monkeypatch):
     monkeypatch.setenv("OCR_DET_BOX_THRESH", "1.5")
     monkeypatch.setenv("OCR_DET_MAX_CANDIDATES", "0")
     monkeypatch.setenv("OCR_DET_USE_DILATION", "maybe")
-    cfg = faster_paddle.OcrEngine(
+    cfg = readrs.OcrEngine(
         model_size="tiny", threads=2,
         det_box_thresh=0.5, det_max_candidates=1000, det_use_dilation=False,
     ).config
@@ -447,7 +447,7 @@ def test_explicit_knobs_beat_env(monkeypatch):
     # a typo in a boolean env flag alone is ignored, not mapped to false
     monkeypatch.delenv("OCR_DET_BOX_THRESH")
     monkeypatch.delenv("OCR_DET_MAX_CANDIDATES")
-    cfg = faster_paddle.OcrEngine(model_size="tiny", threads=2).config
+    cfg = readrs.OcrEngine(model_size="tiny", threads=2).config
     assert cfg["det_use_dilation"] == 0
 
 
@@ -456,23 +456,23 @@ def test_each_det_knob_alone_shifts_output():
     # end-to-end result on their own (they were previously only compared as a
     # combined set, and dilation was never compared True vs False)
     data = _small()
-    base = _signature(faster_paddle.OcrEngine(model_size="tiny", threads=2).ocr(data))
+    base = _signature(readrs.OcrEngine(model_size="tiny", threads=2).ocr(data))
     strict = _signature(
-        faster_paddle.OcrEngine(model_size="tiny", threads=2, det_box_thresh=0.9).ocr(data)
+        readrs.OcrEngine(model_size="tiny", threads=2, det_box_thresh=0.9).ocr(data)
     )
     assert 0 < len(strict) < len(base)
     expanded = _signature(
-        faster_paddle.OcrEngine(model_size="tiny", threads=2, det_unclip_ratio=3.5).ocr(data)
+        readrs.OcrEngine(model_size="tiny", threads=2, det_unclip_ratio=3.5).ocr(data)
     )
     assert expanded != base
     merged = _signature(
-        faster_paddle.OcrEngine(model_size="tiny", threads=2, det_use_dilation=True).ocr(data)
+        readrs.OcrEngine(model_size="tiny", threads=2, det_use_dilation=True).ocr(data)
     )
     assert merged != base
 
 
 def test_rec_only_reads_precropped_lines():
-    eng = faster_paddle.OcrEngine(model_size="tiny", threads=2)
+    eng = readrs.OcrEngine(model_size="tiny", threads=2)
     assert eng.rec([]) == []
     data = _small()
     full = eng.ocr(data)
@@ -499,7 +499,7 @@ def test_rec_only_reads_precropped_lines():
 
 
 def test_det_only_matches_ocr_boxes():
-    eng = faster_paddle.OcrEngine(model_size="tiny", threads=2)
+    eng = readrs.OcrEngine(model_size="tiny", threads=2)
     data = _small()
     full = eng.ocr(data)
     boxes = eng.det(data)
@@ -518,8 +518,8 @@ def test_rec_returns_reads_ocr_text_score_would_drop():
     # `rec()` is documented as unfiltered: crops whose read is whitespace-only
     # or below `text_score` are still returned, while `ocr` drops them
     data = _small()
-    unfiltered = faster_paddle.OcrEngine(model_size="tiny", threads=2, text_score=0.0)
-    filtered = faster_paddle.OcrEngine(model_size="tiny", threads=2, text_score=0.5)
+    unfiltered = readrs.OcrEngine(model_size="tiny", threads=2, text_score=0.0)
+    filtered = readrs.OcrEngine(model_size="tiny", threads=2, text_score=0.5)
     full = unfiltered.ocr(data)
     dropped = [
         b
@@ -552,16 +552,16 @@ def test_rec_returns_reads_ocr_text_score_would_drop():
 def test_mixed_model_sizes():
     data = _small()
     # mixed engine: tiny det + small rec
-    mixed = faster_paddle.OcrEngine(
+    mixed = readrs.OcrEngine(
         model_size="tiny", det_model_size="tiny", rec_model_size="small", threads=2,
     )
     cfg = mixed.config
     assert cfg["det_model_size"] == "tiny"
     assert cfg["rec_model_size"] == "small"
     # det must match a pure tiny engine, rec must match a pure small engine
-    tiny = faster_paddle.OcrEngine(model_size="tiny", threads=2)
+    tiny = readrs.OcrEngine(model_size="tiny", threads=2)
     assert mixed.det(data) == tiny.det(data)
-    small = faster_paddle.OcrEngine(model_size="small", threads=2)
+    small = readrs.OcrEngine(model_size="small", threads=2)
     full = mixed.ocr(data)
     assert len(full["bounds"]) > 50
     crops_ok = list(full["bounds"].values())[:2]
@@ -576,21 +576,21 @@ def test_mixed_model_sizes():
         crops.append(buf.getvalue())
     assert mixed.rec(crops) == small.rec(crops)
     # defaults keep the plain model_size behavior
-    plain = faster_paddle.OcrEngine(model_size="small", threads=2)
+    plain = readrs.OcrEngine(model_size="small", threads=2)
     assert plain.config["det_model_size"] == "small"
     assert plain.config["rec_model_size"] == "small"
     with pytest.raises(ValueError):
-        faster_paddle.OcrEngine(det_model_size="huge")
+        readrs.OcrEngine(det_model_size="huge")
     with pytest.raises(ValueError):
-        faster_paddle.OcrEngine(rec_model_size="huge")
+        readrs.OcrEngine(rec_model_size="huge")
     with pytest.raises(ValueError):
-        faster_paddle.OcrEngine(model_size="huge")
+        readrs.OcrEngine(model_size="huge")
 
 
 @requires_ort
 def test_model_dir_loads_local_models_offline():
     # a code-only build stays fully offline when pointed at local weights
-    eng = faster_paddle.OcrEngine(model_size="tiny", threads=2, model_dir=MODELS_DIR)
+    eng = readrs.OcrEngine(model_size="tiny", threads=2, model_dir=MODELS_DIR)
     cfg = eng.config
     assert cfg["det_source"] == "local"
     assert cfg["rec_source"] == "local"
@@ -599,10 +599,10 @@ def test_model_dir_loads_local_models_offline():
     expected = _signature(eng.ocr(data))
     assert len(expected) > 50
     # deterministic across constructions from the same directory
-    again = faster_paddle.OcrEngine(model_size="tiny", threads=2, model_dir=MODELS_DIR)
+    again = readrs.OcrEngine(model_size="tiny", threads=2, model_dir=MODELS_DIR)
     assert _signature(again.ocr(data)) == expected
     # per-side sizes resolve independently from the same directory
-    mixed = faster_paddle.OcrEngine(
+    mixed = readrs.OcrEngine(
         model_size="tiny", det_model_size="tiny", rec_model_size="tiny",
         threads=2, model_dir=MODELS_DIR,
     )
@@ -614,16 +614,16 @@ def test_model_dir_env_var_and_arg_precedence():
     from unittest.mock import patch
 
     data = _small()
-    before = os.environ.get("FASTER_PADDLE_MODEL_DIR")
-    with patch.dict(os.environ, {"FASTER_PADDLE_MODEL_DIR": MODELS_DIR}):
-        eng = faster_paddle.OcrEngine(model_size="tiny", threads=2)
+    before = os.environ.get("READRS_MODEL_DIR")
+    with patch.dict(os.environ, {"READRS_MODEL_DIR": MODELS_DIR}):
+        eng = readrs.OcrEngine(model_size="tiny", threads=2)
         assert eng.config["det_source"] == "local"
         assert eng.config["model_dir"] == MODELS_DIR
         expected = _signature(eng.ocr(data))
         # explicit arg beats the env var (bogus size still fails, not silently ignored)
         with pytest.raises(ValueError):
-            faster_paddle.OcrEngine(model_size="huge", threads=2)
-    assert os.environ.get("FASTER_PADDLE_MODEL_DIR") == before
+            readrs.OcrEngine(model_size="huge", threads=2)
+    assert os.environ.get("READRS_MODEL_DIR") == before
     assert expected
 
 
@@ -641,7 +641,7 @@ def test_cache_dir_arg_and_env_precedence(tmp_path):
     # A custom cache hit needs no network: seed it with the repo weights.
     cache = tmp_path / "cache"
     seed(cache)
-    # An explicit empty model_dir keeps FASTER_PADDLE_MODEL_DIR (set by the CI
+    # An explicit empty model_dir keeps READRS_MODEL_DIR (set by the CI
     # wheel jobs) from shadowing the cache and resolves to a local miss; a
     # code-only wheel must then report 'cached'. A bundled-all wheel resolves
     # its bundled weights before the cache and legitimately reports 'bundled'.
@@ -649,28 +649,28 @@ def test_cache_dir_arg_and_env_precedence(tmp_path):
     empty.mkdir()
     expected_sources = ("cached", "bundled")
 
-    eng = faster_paddle.OcrEngine(
+    eng = readrs.OcrEngine(
         model_size="tiny", threads=2, model_dir=str(empty), cache_dir=str(cache)
     )
     assert eng.config["cache_dir"] == str(cache)
     assert eng.config["det_source"] in expected_sources
     assert eng.config["rec_source"] == eng.config["det_source"]
 
-    before = os.environ.get("FASTER_PADDLE_CACHE_DIR")
-    with patch.dict(os.environ, {"FASTER_PADDLE_CACHE_DIR": str(cache)}):
-        eng = faster_paddle.OcrEngine(model_size="tiny", threads=2, model_dir=str(empty))
+    before = os.environ.get("READRS_CACHE_DIR")
+    with patch.dict(os.environ, {"READRS_CACHE_DIR": str(cache)}):
+        eng = readrs.OcrEngine(model_size="tiny", threads=2, model_dir=str(empty))
         assert eng.config["cache_dir"] == str(cache)
         assert eng.config["det_source"] in expected_sources
         # explicit arg beats the env var; seed its own cache so this stays
         # offline (an empty cache_dir would force a release download)
         other = tmp_path / "other"
         seed(other)
-        eng = faster_paddle.OcrEngine(
+        eng = readrs.OcrEngine(
             model_size="tiny", threads=2, model_dir=str(empty), cache_dir=str(other)
         )
         assert eng.config["cache_dir"] == str(other)
         assert eng.config["det_source"] in expected_sources
-    assert os.environ.get("FASTER_PADDLE_CACHE_DIR") == before
+    assert os.environ.get("READRS_CACHE_DIR") == before
 
 
 @requires_ort
@@ -683,9 +683,9 @@ def test_truncated_cache_is_not_trusted(tmp_path, monkeypatch):
     cache.mkdir(parents=True)
     for name in ("det.onnx", "rec.onnx"):
         (cache / name).write_bytes(b"\x08" + b"\x00" * 4096)
-    monkeypatch.setenv("FASTER_PADDLE_RELEASE_BASE", "http://127.0.0.1:1")
+    monkeypatch.setenv("READRS_RELEASE_BASE", "http://127.0.0.1:1")
     try:
-        eng = faster_paddle.OcrEngine(
+        eng = readrs.OcrEngine(
             model_size="tiny", threads=2, model_dir=str(empty), cache_dir=str(tmp_path / "cache")
         )
     except RuntimeError as e:
@@ -700,12 +700,12 @@ def test_truncated_cache_is_not_trusted(tmp_path, monkeypatch):
 def test_default_cache_dir_is_versioned(monkeypatch):
     # with no cache_dir argument and no env override the OS cache root is used,
     # namespaced per package version (an override is unversioned by contract)
-    monkeypatch.delenv("FASTER_PADDLE_CACHE_DIR", raising=False)
-    monkeypatch.delenv("FASTER_PADDLE_MODEL_DIR", raising=False)
-    eng = faster_paddle.OcrEngine(model_size="tiny", threads=2, model_dir=MODELS_DIR)
+    monkeypatch.delenv("READRS_CACHE_DIR", raising=False)
+    monkeypatch.delenv("READRS_MODEL_DIR", raising=False)
+    eng = readrs.OcrEngine(model_size="tiny", threads=2, model_dir=MODELS_DIR)
     cache = eng.config["cache_dir"]
-    assert os.path.basename(cache) == "v" + faster_paddle.__version__
-    assert os.path.basename(os.path.dirname(cache)) == "faster_paddle"
+    assert os.path.basename(cache) == "v" + readrs.__version__
+    assert os.path.basename(os.path.dirname(cache)) == "readrs"
 
 
 def _serve_directory(directory):
@@ -749,9 +749,9 @@ def test_mirror_download_lands_in_cache_and_is_reused(tmp_path, monkeypatch):
     try:
         # trailing slash on purpose: the base URL must be trimmed
         monkeypatch.setenv(
-            "FASTER_PADDLE_RELEASE_BASE", f"http://127.0.0.1:{server.server_port}/"
+            "READRS_RELEASE_BASE", f"http://127.0.0.1:{server.server_port}/"
         )
-        eng = faster_paddle.OcrEngine(
+        eng = readrs.OcrEngine(
             model_size="tiny", threads=2, model_dir=str(empty), cache_dir=str(cache)
         )
         if eng.config["det_source"] == "bundled":
@@ -766,8 +766,8 @@ def test_mirror_download_lands_in_cache_and_is_reused(tmp_path, monkeypatch):
             assert (cache / "tiny" / name).read_bytes() == expected
 
         # with the mirror unreachable the fully-populated cache must be reused
-        monkeypatch.setenv("FASTER_PADDLE_RELEASE_BASE", "http://127.0.0.1:1")
-        again = faster_paddle.OcrEngine(
+        monkeypatch.setenv("READRS_RELEASE_BASE", "http://127.0.0.1:1")
+        again = readrs.OcrEngine(
             model_size="tiny", threads=2, model_dir=str(empty), cache_dir=str(cache)
         )
         assert (again.config["det_source"], again.config["rec_source"]) == ("cached", "cached")
@@ -775,9 +775,9 @@ def test_mirror_download_lands_in_cache_and_is_reused(tmp_path, monkeypatch):
         # corrupt entry (right size, wrong magic) -> refetched, rec stays cached
         (cache / "tiny" / "det.onnx").write_bytes(b"\x00" * 2_000_000)
         monkeypatch.setenv(
-            "FASTER_PADDLE_RELEASE_BASE", f"http://127.0.0.1:{server.server_port}/"
+            "READRS_RELEASE_BASE", f"http://127.0.0.1:{server.server_port}/"
         )
-        repaired = faster_paddle.OcrEngine(
+        repaired = readrs.OcrEngine(
             model_size="tiny", threads=2, model_dir=str(empty), cache_dir=str(cache)
         )
         assert repaired.config["det_source"] == "downloaded"
@@ -794,11 +794,11 @@ def test_bundled_source_when_no_local_or_cache(tmp_path, monkeypatch):
     # a bundled-all wheel resolves embedded weights before cache/download; a
     # code-only wheel (needs a download) skips. `bundled` provenance is only
     # observable on a wheel that actually ships weights.
-    monkeypatch.setenv("FASTER_PADDLE_RELEASE_BASE", "http://127.0.0.1:1")
+    monkeypatch.setenv("READRS_RELEASE_BASE", "http://127.0.0.1:1")
     empty = tmp_path / "empty"
     empty.mkdir()
     try:
-        eng = faster_paddle.OcrEngine(
+        eng = readrs.OcrEngine(
             model_size="tiny", threads=2, model_dir=str(empty), cache_dir=str(tmp_path / "cache")
         )
     except RuntimeError as e:
@@ -821,8 +821,8 @@ def test_explicit_model_dir_beats_populated_env_dir(tmp_path, monkeypatch):
     shutil.copy(os.path.join(MODELS_DIR, "tiny", "char_dict.json"), env_dir / "tiny" / "char_dict.json")
     (arg_dir / "tiny" / "char_dict.json").write_text(json.dumps(["@"] * 7000))
 
-    monkeypatch.setenv("FASTER_PADDLE_MODEL_DIR", str(env_dir))
-    eng = faster_paddle.OcrEngine(model_size="tiny", threads=2, model_dir=str(arg_dir))
+    monkeypatch.setenv("READRS_MODEL_DIR", str(env_dir))
+    eng = readrs.OcrEngine(model_size="tiny", threads=2, model_dir=str(arg_dir))
     assert eng.config["model_dir"] == str(arg_dir)
     assert (eng.config["det_source"], eng.config["rec_source"]) == ("local", "local")
     r = eng.ocr(_small())
@@ -833,9 +833,9 @@ def test_explicit_model_dir_beats_populated_env_dir(tmp_path, monkeypatch):
 def test_model_size_validated_even_when_overridden(tmp_path, monkeypatch):
     # a bogus model_size must fail even when both per-side sizes override it,
     # before any weight resolution
-    monkeypatch.setenv("FASTER_PADDLE_RELEASE_BASE", "http://127.0.0.1:1")
+    monkeypatch.setenv("READRS_RELEASE_BASE", "http://127.0.0.1:1")
     with pytest.raises(ValueError, match="unknown model_size"):
-        faster_paddle.OcrEngine(
+        readrs.OcrEngine(
             model_size="bogus", det_model_size="tiny", rec_model_size="tiny",
             model_dir=str(tmp_path), cache_dir=str(tmp_path),
         )
@@ -844,9 +844,9 @@ def test_model_size_validated_even_when_overridden(tmp_path, monkeypatch):
 def test_knob_validation_precedes_download(tmp_path, monkeypatch):
     # with a dead release host, an invalid knob must still raise ValueError:
     # knobs are validated before weight resolution can touch the network
-    monkeypatch.setenv("FASTER_PADDLE_RELEASE_BASE", "http://127.0.0.1:1")
+    monkeypatch.setenv("READRS_RELEASE_BASE", "http://127.0.0.1:1")
     with pytest.raises(ValueError, match="det_box_thresh"):
-        faster_paddle.OcrEngine(
+        readrs.OcrEngine(
             model_size="tiny", det_box_thresh=1.5,
             model_dir=str(tmp_path), cache_dir=str(tmp_path),
         )
@@ -857,7 +857,7 @@ def test_rec_min_width_env_validated_like_arg(monkeypatch):
     for value in ("32", "9999"):
         monkeypatch.setenv("OCR_REC_MIN_WIDTH", value)
         with pytest.raises(ValueError, match="rec_min_width"):
-            faster_paddle.OcrEngine(model_size="tiny")
+            readrs.OcrEngine(model_size="tiny")
 
 
 @requires_ort
@@ -871,7 +871,7 @@ def test_short_custom_dict_errors_instead_of_panicking(tmp_path):
     for name in ("det.onnx", "rec.onnx"):
         shutil.copy(os.path.join(MODELS_DIR, "tiny", name), tiny / name)
     (tiny / "char_dict.json").write_text('["a", "b", "c", "d", "e"]')
-    eng = faster_paddle.OcrEngine(model_size="tiny", threads=2, model_dir=str(tmp_path))
+    eng = readrs.OcrEngine(model_size="tiny", threads=2, model_dir=str(tmp_path))
     with pytest.raises(RuntimeError, match="dictionary"):
         eng.ocr(_small())
 

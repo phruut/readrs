@@ -126,7 +126,7 @@ jobs:
         env:
           OCR_THREADS: "2"
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
-          FASTER_PADDLE_MODEL_DIR: ${{ github.workspace }}/models
+          READRS_MODEL_DIR: ${{ github.workspace }}/models
         run: |
           python -m pip install pytest pillow numpy dist/*.whl
           if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
@@ -145,7 +145,7 @@ jobs:
   # remains the ARM story (an official-archive route is a possible follow-up).
   # Built with --no-default-features so ONNX Runtime is not compiled in: this
   # wheel ships OpenVINO only. The OV DLLs/.so's are vendored INTO the wheel by
-  # build.rs, and it ships under the faster-paddle-openvino distribution name
+  # build.rs, and it ships under the readrs-openvino distribution name
   # so both wheels coexist as release assets.
   linux-ov:
     if: github.event_name != 'push' || github.ref_type == 'tag'
@@ -163,11 +163,11 @@ jobs:
       - name: Rename distribution for the OV wheel
         shell: bash
         run: |
-          sed -i.bak 's/^name = "faster-paddle"$/name = "faster-paddle-openvino"/' pyproject.toml
+          sed -i.bak 's/^name = "readrs"$/name = "readrs-openvino"/' pyproject.toml
           rm -f pyproject.toml.bak
           grep '^name = ' pyproject.toml
-          if ! grep -q '^name = "faster-paddle-openvino"$' pyproject.toml; then
-            echo "::error::pyproject.toml name was not renamed to faster-paddle-openvino; refusing to build a colliding OV wheel"
+          if ! grep -q '^name = "readrs-openvino"$' pyproject.toml; then
+            echo "::error::pyproject.toml name was not renamed to readrs-openvino; refusing to build a colliding OV wheel"
             exit 1
           fi
       - name: Build OV wheels
@@ -206,14 +206,14 @@ jobs:
             export LD_LIBRARY_PATH="$OV_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
       # Convert tiny+small to IR on the fly and run the FULL suite with OV as
       # the default (and only) backend; tests that need ONNX Runtime internals
-      # skip themselves via faster_paddle.__backends__. Medium is covered by
+      # skip themselves via readrs.__backends__. Medium is covered by
       # the local A/B, not CI (conversion cost).
       - name: Test installed OV wheel (OpenVINO only)
         shell: bash
         env:
           OCR_THREADS: "2"
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
-          FASTER_PADDLE_MODEL_DIR: ${{ github.workspace }}/models
+          READRS_MODEL_DIR: ${{ github.workspace }}/models
           OV_IR_DIR: ${{ github.workspace }}/models
           # IR is converted into the checkout's models/ (not a temp dir): the
           # shared suite passes model_dir=models, which now beats OV_IR_DIR, and
@@ -223,7 +223,7 @@ jobs:
           python -m pip install dist/*.whl
           echo "--- vendored runtime proof (fatal if incomplete) ---"
           python scripts/check_wheel_runtime.py dist/*.whl
-          python -c "import faster_paddle; assert faster_paddle.__backends__ == ['ov'], faster_paddle.__backends__; print('backends OK:', faster_paddle.__backends__, faster_paddle.__runtime_build__)"
+          python -c "import readrs; assert readrs.__backends__ == ['ov'], readrs.__backends__; print('backends OK:', readrs.__backends__, readrs.__runtime_build__)"
           if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
@@ -261,7 +261,7 @@ jobs:
         env:
           OCR_THREADS: "2"
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
-          FASTER_PADDLE_MODEL_DIR: ${{ github.workspace }}/models
+          READRS_MODEL_DIR: ${{ github.workspace }}/models
         run: |
           python -m pip install pytest pillow numpy dist/*.whl
           if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
@@ -277,7 +277,7 @@ jobs:
 
   # Windows OpenVINO wheel. Native deps come from pinned pip packages
   # (openvino for the runtime, libclang for bindgen); the wheel itself stays
-  # self-contained via build.rs vendoring. Ships as faster-paddle-openvino.
+  # self-contained via build.rs vendoring. Ships as readrs-openvino.
   windows-ov:
     if: github.event_name != 'push' || github.ref_type == 'tag'
     runs-on: windows-latest
@@ -310,11 +310,11 @@ jobs:
       - name: Rename distribution for the OV wheel
         shell: bash
         run: |
-          sed -i.bak 's/^name = "faster-paddle"$/name = "faster-paddle-openvino"/' pyproject.toml
+          sed -i.bak 's/^name = "readrs"$/name = "readrs-openvino"/' pyproject.toml
           rm -f pyproject.toml.bak
           grep '^name = ' pyproject.toml
-          if ! grep -q '^name = "faster-paddle-openvino"$' pyproject.toml; then
-            echo "::error::pyproject.toml name was not renamed to faster-paddle-openvino; refusing to build a colliding OV wheel"
+          if ! grep -q '^name = "readrs-openvino"$' pyproject.toml; then
+            echo "::error::pyproject.toml name was not renamed to readrs-openvino; refusing to build a colliding OV wheel"
             exit 1
           fi
       - name: Build OV wheels
@@ -328,7 +328,7 @@ jobs:
         env:
           OCR_THREADS: "2"
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
-          FASTER_PADDLE_MODEL_DIR: ${{ github.workspace }}/models
+          READRS_MODEL_DIR: ${{ github.workspace }}/models
           OV_IR_DIR: ${{ github.workspace }}/models
           # IR is converted into the checkout's models/ (not a temp dir): the
           # shared suite passes model_dir=models, which now beats OV_IR_DIR, and
@@ -341,7 +341,7 @@ jobs:
           python -m pip install dist/*.whl
           echo "--- vendored runtime proof (fatal if incomplete) ---"
           python scripts/check_wheel_runtime.py dist/*.whl
-          python -c "import faster_paddle; assert faster_paddle.__backends__ == ['ov'], faster_paddle.__backends__; print('backends OK:', faster_paddle.__backends__, faster_paddle.__runtime_build__)"
+          python -c "import readrs; assert readrs.__backends__ == ['ov'], readrs.__backends__; print('backends OK:', readrs.__backends__, readrs.__runtime_build__)"
           if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
@@ -380,7 +380,7 @@ jobs:
         env:
           OCR_THREADS: "2"
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
-          FASTER_PADDLE_MODEL_DIR: ${{ github.workspace }}/models
+          READRS_MODEL_DIR: ${{ github.workspace }}/models
         run: |
           python -m pip install pytest pillow numpy dist/*.whl
           if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
@@ -395,7 +395,7 @@ jobs:
           path: dist
 
   # macOS (Apple Silicon) OpenVINO wheel. CPU-only on macOS, same shape as the
-  # other OV jobs: pinned pip runtime, vendored dylibs, faster-paddle-openvino
+  # other OV jobs: pinned pip runtime, vendored dylibs, readrs-openvino
   # distribution name. Linux/macOS .so/.dylib names in build.rs are verified
   # against the pinned pip layout; this job is the release gate for them.
   macos-ov:
@@ -431,11 +431,11 @@ jobs:
       - name: Rename distribution for the OV wheel
         shell: bash
         run: |
-          sed -i.bak 's/^name = "faster-paddle"$/name = "faster-paddle-openvino"/' pyproject.toml
+          sed -i.bak 's/^name = "readrs"$/name = "readrs-openvino"/' pyproject.toml
           rm -f pyproject.toml.bak
           grep '^name = ' pyproject.toml
-          if ! grep -q '^name = "faster-paddle-openvino"$' pyproject.toml; then
-            echo "::error::pyproject.toml name was not renamed to faster-paddle-openvino; refusing to build a colliding OV wheel"
+          if ! grep -q '^name = "readrs-openvino"$' pyproject.toml; then
+            echo "::error::pyproject.toml name was not renamed to readrs-openvino; refusing to build a colliding OV wheel"
             exit 1
           fi
       - name: Build OV wheels
@@ -449,7 +449,7 @@ jobs:
         env:
           OCR_THREADS: "2"
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
-          FASTER_PADDLE_MODEL_DIR: ${{ github.workspace }}/models
+          READRS_MODEL_DIR: ${{ github.workspace }}/models
           OV_IR_DIR: ${{ github.workspace }}/models
           # IR is converted into the checkout's models/ (not a temp dir): the
           # shared suite passes model_dir=models, which now beats OV_IR_DIR, and
@@ -464,7 +464,7 @@ jobs:
           python -m pip install dist/*.whl
           echo "--- vendored runtime proof (fatal if incomplete) ---"
           python scripts/check_wheel_runtime.py dist/*.whl
-          python -c "import faster_paddle; assert faster_paddle.__backends__ == ['ov'], faster_paddle.__backends__; print('backends OK:', faster_paddle.__backends__, faster_paddle.__runtime_build__)"
+          python -c "import readrs; assert readrs.__backends__ == ['ov'], readrs.__backends__; print('backends OK:', readrs.__backends__, readrs.__runtime_build__)"
           if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
@@ -482,8 +482,8 @@ jobs:
           unzip -l dist/*.whl | head -n 40 || true
           echo "--- installed package ---"
           PURE=$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
-          ls -la "$PURE" | grep -i -E "faster|openvino" || true
-          PKG=$(ls -d "$PURE"/faster_paddle* 2>/dev/null | head -n 1)
+          ls -la "$PURE" | grep -i -E "readrs|openvino" || true
+          PKG=$(ls -d "$PURE"/readrs* 2>/dev/null | head -n 1)
           echo "PKG=$PKG"
           if [ -n "$PKG" ] && [ -d "$PKG" ]; then
             ls -la "$PKG"
@@ -542,7 +542,7 @@ jobs:
           OCR_THREADS: "2"
         run: |
           python -c "
-          from faster_paddle import OcrEngine
+          from readrs import OcrEngine
           eng = OcrEngine(model_size='tiny', threads=2)
           cfg = eng.config
           assert (cfg['det_source'], cfg['rec_source']) == ('downloaded', 'downloaded'), cfg
@@ -572,13 +572,13 @@ jobs:
           OCR_THREADS: "2"
         run: |
           python -c "
-          import faster_paddle
-          assert 'ort' not in faster_paddle.__backends__, faster_paddle.__backends__
+          import readrs
+          assert 'ort' not in readrs.__backends__, readrs.__backends__
           from PIL import Image, ImageDraw
           im = Image.new('RGB', (800, 200), 'white')
           ImageDraw.Draw(im).text((20, 60), 'Hello OV 123', fill='black')
           im.save('/tmp/ov-smoke.png')
-          from faster_paddle import OcrEngine
+          from readrs import OcrEngine
           eng = OcrEngine(model_size='tiny', backend='ov', threads=2)
           cfg = eng.config
           assert (cfg['det_source'], cfg['rec_source']) == ('downloaded', 'downloaded'), cfg
@@ -588,7 +588,7 @@ jobs:
 
   # Tag-only: attach the prebuilt wheels (+ sdist) to the GitHub release so
   # consumers can install without Rust/MSVC, e.g.
-  #   uv pip install https://github.com/phruut/faster-paddle/releases/download/v1.2.2/<wheel-file>
+  #   uv pip install https://github.com/phruut/readrs/releases/download/v2.0.0/<wheel-file>
   # Gated on both download checks so the wheels only publish once they and the
   # pinned model-weights release are validated. Version releases carry wheels
   # only; weights live in the separate Models release.

@@ -1,4 +1,4 @@
-"""Raw pixel (numpy array) input tests for faster_paddle.
+"""Raw pixel (numpy array) input tests for readrs.
 
 Covers ocr/det/rec/ocr_batch/prepare with uint8 arrays (RGB, BGR, gray,
 RGBA), array-vs-bytes equality, and error paths.
@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-import faster_paddle
+import readrs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = os.path.join(HERE, "fixtures", "document.png")
@@ -25,7 +25,7 @@ _ENG = None
 def eng():
     global _ENG
     if _ENG is None:
-        _ENG = faster_paddle.OcrEngine(model_size="tiny", threads=2, model_dir=MODELS_DIR)
+        _ENG = readrs.OcrEngine(model_size="tiny", threads=2, model_dir=MODELS_DIR)
     return _ENG
 
 
@@ -221,9 +221,9 @@ def test_bytes_only_without_numpy():
                     raise ModuleNotFoundError("No module named 'numpy'")
 
         sys.meta_path.insert(0, BlockNumpy())
-        import faster_paddle
+        import readrs
 
-        e = faster_paddle.OcrEngine(model_size="tiny", threads=2, model_dir={MODELS_DIR!r})
+        e = readrs.OcrEngine(model_size="tiny", threads=2, model_dir={MODELS_DIR!r})
         data = open({FIXTURE!r}, "rb").read()
         r = e.ocr(data)
         assert r["text"], r

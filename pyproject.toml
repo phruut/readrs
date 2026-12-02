@@ -3,14 +3,14 @@ requires = ["maturin>=1.12.1,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "faster-paddle"
-version = "1.2.2"
-description = "Fast CPU OCR — PaddleOCR PP-OCRv6 tiny/small/medium in Rust, with ONNX Runtime or OpenVINO inference, hardware-aware scheduling and multi-image recognition."
+name = "readrs"
+version = "2.0.0"
+description = "readrs: fast CPU OCR for PaddleOCR PP-OCRv6 tiny/small/medium, with ONNX Runtime or OpenVINO inference, hardware-aware scheduling and multi-image recognition."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
 authors = [{ name = "phruut", email = "102803247+phruut@users.noreply.github.com" }]
-keywords = ["ocr", "paddleocr", "ppocr", "onnx", "onnxruntime", "rust", "cpu", "text-recognition"]
+keywords = ["ocr", "readrs", "paddleocr", "ppocr", "onnx", "onnxruntime", "rust", "cpu", "text-recognition"]
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
@@ -23,11 +23,11 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/phruut/faster-paddle"
-Repository = "https://github.com/phruut/faster-paddle"
+Homepage = "https://github.com/phruut/readrs"
+Repository = "https://github.com/phruut/readrs"
 
 [tool.maturin]
-module-name = "faster_paddle"
+module-name = "readrs"
 python-source = "python"
 # Wheels are pyo3 extension modules. This is intentionally not a default Cargo
 # feature so `cargo test` links libpython; note maturin ignores this list when
@@ -38,7 +38,7 @@ strip = true
 # build.rs stages the vendored CPU runtime flat into $OUT_DIR, and this include
 # drops it into the package beside the extension (flat: plugin discovery
 # resolves relative to plugins.xml). Matches nothing for ORT-only builds.
-include = [{ path = "*", from = "out-dir", to = "faster_paddle/" }]
+include = [{ path = "*", from = "out-dir", to = "readrs/" }]
 # Bundled model bytes (if any, via `--features bundled-*`) live in the
 # extension. Cargo.toml includes the source assets in sdists; duplicating
 # them as wheel data would inflate downloads.

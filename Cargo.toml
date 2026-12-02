@@ -1,10 +1,10 @@
 [package]
-name = "faster_paddle"
-version = "1.2.2"
+name = "readrs"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
-description = "Fast CPU OCR (PaddleOCR PP-OCRv6 tiny/small/medium) with Python bindings, powered by ONNX Runtime or OpenVINO."
-repository = "https://github.com/phruut/faster-paddle"
+description = "readrs: fast CPU OCR for PaddleOCR PP-OCRv6 models, with Python bindings and ONNX Runtime or OpenVINO inference."
+repository = "https://github.com/phruut/readrs"
 # Models are optional at build time. The default wheel bundles nothing
 # (code-only); sizes load from `model_dir`, the local cache, or a one-time
 # download from the GitHub release. Build with `--features bundled-tiny`,
@@ -12,7 +12,7 @@ repository = "https://github.com/phruut/faster-paddle"
 include = ["/src/**/*", "/models/**/*", "/build.rs", "/README.md", "/docs/**/*.md", "/benchmarks/**/*.py", "/benchmarks/results/*.jsonl", "/benchmarks/results/*.log", "/pyproject.toml", "/python/**/*.py", "/LICENSE"]
 
 [lib]
-name = "faster_paddle"
+name = "readrs"
 crate-type = ["cdylib", "rlib"]
 
 [features]

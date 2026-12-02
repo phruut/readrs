@@ -7,10 +7,10 @@ recipes live in [usage.md](usage.md).
 
 | | |
 |---|---|
-| `faster_paddle.ocr(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb") -> dict` | OCR encoded image bytes or a uint8 numpy array (shared default engine). |
-| `faster_paddle.ocr_batch(images, *, batch_size=4, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb") -> list[dict]` | OCR multiple encoded images/arrays; results preserve input order. |
-| `faster_paddle.ocr_base64(image_base64, resize=False, denoise=False, deskew=False, binarize=False) -> dict` | OCR a base64 image string. |
-| `faster_paddle.prepare(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", return_array=False) -> bytes` | Preprocess only; PNG bytes by default, `(H, W, 3)` numpy array with `return_array=True`. Array input with no preprocessing option enabled is returned as the layout-converted `(H, W, 3)` array regardless of `return_array`. |
+| `readrs.ocr(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb") -> dict` | OCR encoded image bytes or a uint8 numpy array (shared default engine). |
+| `readrs.ocr_batch(images, *, batch_size=4, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb") -> list[dict]` | OCR multiple encoded images/arrays; results preserve input order. |
+| `readrs.ocr_base64(image_base64, resize=False, denoise=False, deskew=False, binarize=False) -> dict` | OCR a base64 image string. |
+| `readrs.prepare(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", return_array=False) -> bytes` | Preprocess only; PNG bytes by default, `(H, W, 3)` numpy array with `return_array=True`. Array input with no preprocessing option enabled is returned as the layout-converted `(H, W, 3)` array regardless of `return_array`. |
 
 ## OcrEngine
 
@@ -36,6 +36,29 @@ recipes live in [usage.md](usage.md).
 details and the execution order are in
 [usage.md](usage.md#optional-preprocessing).
 
+## Result
+
+`ocr`, `ocr_batch` and `ocr_base64` return:
+
+```python
+{
+  "text": "full text in reading order",
+  "structured_text": "layout-preserving text",
+  "bounds": {
+      0: {
+          "topLeftCoord": (x1, y1),
+          "bottomRightCoord": (x2, y2),
+          "text": "line text",
+          "confidence": 0.97,
+      },
+  },
+}
+```
+
+`bounds` keys are box indices in reading order. `text` and `bounds` match the
+JSON contract of the original `paddle-ocr-api` service, so existing consumers
+of that service can use readrs as a drop-in replacement.
+
 ## Constructor
 
 ```python
@@ -52,14 +75,14 @@ OcrEngine(
 
 | argument | default | meaning |
 |---|---|---|
-| `model_size` | `"tiny"` | `"tiny"`, `"small"`, or `"medium"`. Sizes not built into this wheel are downloaded once and cached (see the README). |
+| `model_size` | `"tiny"` | `"tiny"`, `"small"`, or `"medium"`. Sizes not built into this wheel are downloaded once and cached (see [install.md](install.md)). |
 | `threads` | auto | Total CPU budget: physical cores, bounded by process affinity and OS/container quota. A positive value overrides discovery. |
 | `rec_batch` | `1` | Actual maximum crops per recognition tensor. Independent crops share the worker pool. Larger caps are available for tuning. The `ov` backend always uses 1. |
 | `det_max_side` | `1600` | Detector long-side limit; recognition crops still come from the original source. Lower values can miss small text. Values <= 0 restore the reference 4000; positive values must be at least 32. |
 | `det_model_size` | `model_size` | Detection model size. |
 | `rec_model_size` | `model_size` | Recognition model size. Mixing sizes (e.g. `OcrEngine("tiny", rec_model_size="small")`) loads a fast detector with a more accurate recognizer in one engine. |
-| `model_dir` | `FASTER_PADDLE_MODEL_DIR` | Directory with local weights. Each needed size falls back to bundled weights (if built in), then cache, then a one-time download. Local files win, so a code-only build stays fully offline. |
-| `cache_dir` | `FASTER_PADDLE_CACHE_DIR` | Download cache root (`{cache_dir}/{size}/`, unversioned). Defaults to the OS cache (`.../faster_paddle/v<VERSION>`). |
+| `model_dir` | `READRS_MODEL_DIR` | Directory with local weights. Each needed size falls back to bundled weights (if built in), then cache, then a one-time download. Local files win, so a code-only build stays fully offline. |
+| `cache_dir` | `READRS_CACHE_DIR` | Download cache root (`{cache_dir}/{size}/`, unversioned). Defaults to the OS cache (`.../readrs/v<VERSION>`). |
 | `det_min_side` | `736` | Minimum detector short side (nonnegative). Set `0` to disable minimum-side upscaling. Dimensions are still rounded to multiples of 32. |
 | `rec_min_width` | 64 tiny, 96 small, 320 medium | Recognition padding floor. Set `320` for the reference padding behavior. Shorter padding changes context and can change text/confidence; validate your languages and documents when migrating. Valid range 64-3200. |
 | `det_thresh` | `0.2` | Detection probability-map threshold, `0.0`-`1.0`. |
@@ -68,7 +91,7 @@ OcrEngine(
 | `det_max_candidates` | `3000` | Maximum detection boxes kept before scoring, `1`-`10000`. |
 | `text_score` | `0.0` (keep all) | Drop reads whose confidence is below this, `0.0`-`1.0`. Applies to `ocr`/`ocr_batch` only; when set above zero, whitespace-only reads are dropped as well. `rec` never filters. |
 | `det_use_dilation` | `False` | 2x2 OR-dilate the detection mask before connected components. Merges components with small gaps between them. |
-| `backend` | wheel's runtime | `"ort"` (default wheel) or `"ov"` (OpenVINO wheel). Passing a backend the wheel wasn't built with raises a clear error. `"ov"` reads IR weights: explicit `model_dir` beats `OV_IR_DIR`, which beats `FASTER_PADDLE_MODEL_DIR`; always uses singleton `rec_batch`. |
+| `backend` | wheel's runtime | `"ort"` (default wheel) or `"ov"` (OpenVINO wheel). Passing a backend the wheel wasn't built with raises a clear error. `"ov"` reads IR weights: explicit `model_dir` beats `OV_IR_DIR`, which beats `READRS_MODEL_DIR`; always uses singleton `rec_batch`. |
 
 Out-of-range values (or an unknown `model_size`/`backend`) raise `ValueError`;
 validation happens before any weight lookup or download.
@@ -106,9 +129,9 @@ OpenVINO backend only.
 | `OCR_APPROX_GELU` | approximate GELU (ORT builds). Stays off: its measured end-to-end benefit was inconsistent and it changed a detection. |
 | `OCR_DEBUG` | `[dbg]` timing lines on stderr |
 | `OV_NUM_STREAMS` | OpenVINO streams for the compiled models (OV builds; default 1 for the detector and `min(pool, 4)` for recognition) |
-| `FASTER_PADDLE_MODEL_DIR` | default `model_dir` |
-| `FASTER_PADDLE_CACHE_DIR` | default `cache_dir` |
-| `FASTER_PADDLE_RELEASE_BASE` | download base URL (local mirror). Assets are fetched from `{base}/{models tag}/{asset}` (default tag `models-v1`), e.g. `ppocrv6_tiny_det.onnx` or `ppocrv6_tiny_det.xml`; a trailing `/` is ignored. |
+| `READRS_MODEL_DIR` | default `model_dir` |
+| `READRS_CACHE_DIR` | default `cache_dir` |
+| `READRS_RELEASE_BASE` | download base URL (local mirror). Assets are fetched from `{base}/{models tag}/{asset}` (default tag `models-v1`), e.g. `ppocrv6_tiny_det.onnx` or `ppocrv6_tiny_det.xml`; a trailing `/` is ignored. |
 | `OV_IR_DIR` | IR weight directory for `backend="ov"` (an explicit `model_dir` argument wins over it) |
 
 ## Parallelism
@@ -144,6 +167,6 @@ relevant: ONNX Runtime adds `approximate_gelu`, `det_spin`, `rec_spin`,
 `backend_ov` and `rec_buckets`. Useful for diagnostics and reproducible
 benchmarks.
 
-Module-level: `faster_paddle.__version__` is the package version,
-`faster_paddle.__backends__` lists the compiled runtimes and
-`faster_paddle.__runtime_build__` the linked runtime version.
+Module-level: `readrs.__version__` is the package version,
+`readrs.__backends__` lists the compiled runtimes and
+`readrs.__runtime_build__` the linked runtime version.

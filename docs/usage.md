@@ -37,7 +37,7 @@ image, in the same order:
 
 ```python
 from pathlib import Path
-from faster_paddle import OcrEngine
+from readrs import OcrEngine
 
 paths = [Path("page1.png"), Path("page2.jpg"), Path("page3.png")]
 images = [path.read_bytes() for path in paths]
@@ -51,9 +51,9 @@ for path, result in zip(paths, results):
 The shared default tiny engine also supports batches:
 
 ```python
-import faster_paddle
+import readrs
 
-results = faster_paddle.ocr_batch(images, batch_size=4, resize=True)
+results = readrs.ocr_batch(images, batch_size=4, resize=True)
 ```
 
 `ocr_batch(images, *, batch_size=4, resize=False, denoise=False, deskew=False,
@@ -109,7 +109,7 @@ returned unchanged; a numpy array is returned as the layout-converted
 
 ```python
 prepared = engine.prepare(image_bytes, resize=True, denoise=True, deskew=True, binarize=False)
-# or module-level:  faster_paddle.prepare(image_bytes, resize=True, ...)
+# or module-level:  readrs.prepare(image_bytes, resize=True, ...)
 
 with open("prepared.png", "wb") as f:
     f.write(prepared)

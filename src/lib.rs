@@ -1,4 +1,4 @@
-//! Python bindings for FasterPaddle — a fast, CPU-only OCR engine for
+//! Python bindings for readrs — a fast, CPU-only OCR engine for
 //! PaddleOCR's PP-OCRv6 detection + recognition models.
 //!
 //! Model weights are optional at build time (cargo features `bundled-tiny`,
@@ -76,7 +76,7 @@ use numpy::{
 use ocr::Engine;
 use ocr::ImageRgb;
 /// Inference backend behind an engine. One backend is compiled per released
-/// wheel: ORT in the default wheel, OpenVINO in the `faster-paddle-openvino`
+/// wheel: ORT in the default wheel, OpenVINO in the `readrs-openvino`
 /// wheel (`--no-default-features --features openvino-backend`). Enabling both
 /// features at once is possible for local A/B builds.
 enum BackendEngine {
@@ -204,7 +204,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 // workflow (.github/workflows/models.yml). The tag is deliberately NOT tied to
 // the crate version: weight assets are shared by every library version, so
 // version releases stay wheels-only. Bump this tag if weights ever change.
-const RELEASE_BASE: &str = "https://github.com/phruut/faster-paddle/releases/download";
+const RELEASE_BASE: &str = "https://github.com/phruut/readrs/releases/download";
 const MODELS_TAG: &str = "models-v1";
 
 fn parse_dict(json: &str) -> Vec<String> {
@@ -254,12 +254,12 @@ fn bundled_rec(size: &str) -> Option<&'static [u8]> {
     }
 }
 
-/// Explicit model directory: constructor arg wins, else FASTER_PADDLE_MODEL_DIR.
+/// Explicit model directory: constructor arg wins, else READRS_MODEL_DIR.
 fn resolve_model_dir(explicit: Option<&str>) -> Option<std::path::PathBuf> {
     let raw = explicit
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| std::env::var("FASTER_PADDLE_MODEL_DIR").ok())
+        .or_else(|| std::env::var("READRS_MODEL_DIR").ok())
         .filter(|s| !s.is_empty())?;
     Some(std::path::PathBuf::from(raw))
 }
@@ -279,7 +279,7 @@ fn local_model_bytes(
         return Some(bytes);
     }
     eprintln!(
-        "[faster-paddle] ignoring {} ({} bytes): too small for model weights",
+        "[readrs] ignoring {} ({} bytes): too small for model weights",
         path.display(),
         bytes.len()
     );
@@ -354,31 +354,31 @@ fn resolve_rec(
 }
 
 /// Release host for one-time model downloads. Overridable for testing via
-/// `FASTER_PADDLE_RELEASE_BASE` (e.g. a local mirror); production uses the
+/// `READRS_RELEASE_BASE` (e.g. a local mirror); production uses the
 /// GitHub release. Trailing slashes are trimmed so the
 /// `{base}/{MODELS_TAG}/...` URL never gains a double slash.
 fn release_base() -> String {
-    std::env::var("FASTER_PADDLE_RELEASE_BASE")
+    std::env::var("READRS_RELEASE_BASE")
         .ok()
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_end_matches('/').to_string())
         .unwrap_or_else(|| RELEASE_BASE.to_string())
 }
 
-/// Cache root override: constructor arg wins, else FASTER_PADDLE_CACHE_DIR.
+/// Cache root override: constructor arg wins, else READRS_CACHE_DIR.
 /// `None` means the default OS cache root.
 fn resolve_cache_dir(explicit: Option<&str>) -> Option<std::path::PathBuf> {
     let raw = explicit
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| std::env::var("FASTER_PADDLE_CACHE_DIR").ok())
+        .or_else(|| std::env::var("READRS_CACHE_DIR").ok())
         .filter(|s| !s.is_empty())?;
     Some(std::path::PathBuf::from(raw))
 }
 
 /// Cache root shared by ONNX and IR weights. An override is used as-is
 /// (unversioned: `{root}/{size}/`); otherwise the default versioned OS
-/// cache root (`.../faster_paddle/v<VERSION>`) applies.
+/// cache root (`.../readrs/v<VERSION>`) applies.
 fn cache_root(custom: Option<&std::path::Path>) -> PyResult<std::path::PathBuf> {
     if let Some(p) = custom {
         return Ok(p.to_path_buf());
@@ -387,7 +387,7 @@ fn cache_root(custom: Option<&std::path::Path>) -> PyResult<std::path::PathBuf> 
         .ok_or_else(|| {
             PyRuntimeError::new_err("cannot determine a cache directory for models")
         })
-        .map(|d| d.join("faster_paddle").join(format!("v{VERSION}")))
+        .map(|d| d.join("readrs").join(format!("v{VERSION}")))
 }
 
 /// Per-size cache directory under `root`.
@@ -515,7 +515,7 @@ fn fetch_cached_with_hint(
             return Ok((bytes, "cached"));
         }
         eprintln!(
-            "[faster-paddle] ignoring invalid cached {} ({} bytes): refetching",
+            "[readrs] ignoring invalid cached {} ({} bytes): refetching",
             path.display(),
             bytes.len()
         );
@@ -815,7 +815,7 @@ fn env_bool(name: &str) -> Option<bool> {
     match parse_bool(&raw) {
         Some(v) => Some(v),
         None => {
-            eprintln!("[faster-paddle] ignoring {name}={raw:?}: expected 1/0/true/false");
+            eprintln!("[readrs] ignoring {name}={raw:?}: expected 1/0/true/false");
             None
         }
     }
@@ -995,7 +995,7 @@ fn new_engine(
     #[cfg(not(feature = "ort-backend"))]
     return Err(PyRuntimeError::new_err(
         "backend=\"ort\" is not available in this OpenVINO-only build; \
-         install the default faster-paddle wheel for ONNX Runtime",
+         install the default readrs wheel for ONNX Runtime",
     ));
     #[cfg(feature = "ort-backend")]
     {
@@ -1063,7 +1063,7 @@ fn new_ov_engine(
 )> {
     // Weights resolve local-first, then cache/download — same contract as
     // ONNX. Explicit `model_dir` beats `OV_IR_DIR` (constructor beats env),
-    // which beats the `FASTER_PADDLE_MODEL_DIR` fallback.
+    // which beats the `READRS_MODEL_DIR` fallback.
     let ir_dir = resolve_ir_dir(explicit_dir, model_dir);
     let dict = match ir_dir.as_deref().and_then(|d| local_dict(Some(d), rec_size)) {
         Some(json) => parse_dict_owned(&json, rec_size)?,
@@ -1133,7 +1133,7 @@ fn ir_rec_assets(size: &str) -> (&'static str, &'static str) {
 }
 
 /// IR weight directory: explicit `model_dir` beats `OV_IR_DIR`, which beats
-/// the `FASTER_PADDLE_MODEL_DIR` fallback. Layout mirrors the ONNX layout:
+/// the `READRS_MODEL_DIR` fallback. Layout mirrors the ONNX layout:
 /// `{dir}/{size}/{det.xml,det.bin,rec.xml,rec.bin}`. `None` means straight to
 /// cache/download (first OV use fetches the release IR once, like ONNX).
 #[cfg(feature = "openvino-backend")]
@@ -1354,11 +1354,11 @@ impl OcrEngine {
     ///     model_dir: optional directory with local weights
     ///         (`{model_dir}/{tiny,small,medium}/{det.onnx,rec.onnx}`, plus an
     ///         optional `char_dict.json` per size). Falls back to
-    ///         `FASTER_PADDLE_MODEL_DIR`. Local files beat bundled, cached, and
+    ///         `READRS_MODEL_DIR`. Local files beat bundled, cached, and
     ///         downloaded weights, so a code-only build stays fully offline.
     ///     cache_dir: optional download cache root (`{cache_dir}/{size}/`).
-    ///         Falls back to `FASTER_PADDLE_CACHE_DIR`, else the OS cache
-    ///         (`.../faster_paddle/v<VERSION>`). An override is unversioned so
+    ///         Falls back to `READRS_CACHE_DIR`, else the OS cache
+    ///         (`.../readrs/v<VERSION>`). An override is unversioned so
     ///         upgrades reuse the same files.
     ///     threads: total CPU budget; defaults to available physical cores,
     ///         respecting affinity and container limits.
@@ -1846,7 +1846,7 @@ fn py_prepare<'py>(
 }
 
 #[pymodule]
-fn faster_paddle(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn readrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     #[cfg(feature = "ort-backend")]
     m.add("__runtime_build__", ort::info())?;
@@ -1905,7 +1905,7 @@ mod tests {
 
     #[test]
     fn write_cache_file_replaces_atomically_and_cleans_up() {
-        let dir = std::env::temp_dir().join(format!("faster_paddle_cache_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("readrs_cache_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         write_cache_file(&dir, "det.onnx", b"first").unwrap();

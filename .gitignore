@@ -17,4 +17,4 @@ uv.lock
 # vendored runtime beside the extension in the source tree. Wheels get theirs
 # from OUT_DIR (see the pyproject include), so these are never committed.
 *.dll
-python/faster_paddle/plugins.xml
+python/readrs/plugins.xml

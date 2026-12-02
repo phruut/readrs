@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a built faster-paddle OpenVINO wheel vendors its native runtime.
+"""Verify a built readrs OpenVINO wheel vendors its native runtime.
 
 The OV wheels must be self-contained: build.rs stages the pinned OpenVINO
 runtime into the package directory, where the OS loader finds it beside the
@@ -51,7 +51,7 @@ PLATFORM_PATTERNS = {
     ],
 }
 
-EXTENSION = re.compile(r"^faster_paddle/faster_paddle.*\.(so|pyd)$")
+EXTENSION = re.compile(r"^readrs/readrs.*\.(so|pyd)$")
 
 
 def platform_of(wheel_path):
@@ -73,7 +73,7 @@ def check(wheel_path):
     """Return (missing patterns, package member names) for one wheel."""
     platform = platform_of(wheel_path)
     names = zipfile.ZipFile(wheel_path).namelist()
-    package = [n for n in names if n.startswith("faster_paddle/")]
+    package = [n for n in names if n.startswith("readrs/")]
     missing = []
     if not any(EXTENSION.match(n) for n in names):
         missing.append("extension module (*.pyd/*.so)")

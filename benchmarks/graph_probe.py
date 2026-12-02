@@ -18,7 +18,7 @@ for size in ['tiny','small']:
    print(json.dumps(dict(size=size,width=w,shape=y.shape,median_ms=statistics.median(ts))),flush=True)
   except Exception as e: print(json.dumps(dict(size=size,width=w,error=str(e))),flush=True)
  del s
- opt.enable_profiling=True; opt.profile_file_prefix=os.path.join(tempfile.gettempdir(),'faster-paddle-audit-'+size)
+ opt.enable_profiling=True; opt.profile_file_prefix=os.path.join(tempfile.gettempdir(),'readrs-audit-'+size)
  s=ort.InferenceSession(f'models/{size}/rec.onnx',opt,providers=['CPUExecutionProvider'])
  x=np.random.default_rng(0).uniform(-1,1,(1,3,48,320)).astype('float32')
  for _ in range(5):s.run(None,{'x':x})

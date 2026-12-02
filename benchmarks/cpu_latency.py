@@ -10,14 +10,14 @@ Signatures compare ordered text and boxes, excluding floating-point confidence.
 import os,sys,json,time,statistics,subprocess,hashlib
 configs=[('default',{}),('pool16',{'REC_POOL':'16'}),('budget320',{'REC_BUDGET':'320'}),('pool16-budget320',{'REC_POOL':'16','REC_BUDGET':'320'}),('det8-pool16-budget320',{'OCR_DET_THREADS':'8','REC_POOL':'16','REC_BUDGET':'320'}),('det4-pool16-budget320',{'OCR_DET_THREADS':'4','REC_POOL':'16','REC_BUDGET':'320'}),('det16-pool16-budget320',{'OCR_DET_THREADS':'16','REC_POOL':'16','REC_BUDGET':'320'}),('det8-pool8-threads8-budget320',{'OCR_DET_THREADS':'8','REC_POOL':'8','REC_BUDGET':'320','AUDIT_THREADS':'8'}),('det8-pool16-budget800',{'OCR_DET_THREADS':'8','REC_POOL':'16'}),('det8-pool16-budget1600',{'OCR_DET_THREADS':'8','REC_POOL':'16','REC_BUDGET':'1600'})]
 if len(sys.argv)>1:
- import faster_paddle
+ import readrs
  from PIL import Image
  import io
  size,name,large=sys.argv[1:]
  b=open('tests/fixtures/document.png','rb').read()
  if large=='1':
   im=Image.open(io.BytesIO(b)).convert('RGB').resize((2400,3200)); f=io.BytesIO(); im.save(f,format='PNG'); b=f.getvalue()
- t=time.perf_counter(); e=faster_paddle.OcrEngine(model_size=size,threads=int(os.environ['AUDIT_THREADS']) if 'AUDIT_THREADS' in os.environ else None); init=time.perf_counter()-t
+ t=time.perf_counter(); e=readrs.OcrEngine(model_size=size,threads=int(os.environ['AUDIT_THREADS']) if 'AUDIT_THREADS' in os.environ else None); init=time.perf_counter()-t
  e.ocr(b); ts=[]
  for _ in range(5):
   t=time.perf_counter(); r=e.ocr(b); ts.append((time.perf_counter()-t)*1000)

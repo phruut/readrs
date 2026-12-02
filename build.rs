@@ -268,7 +268,7 @@ fn prune_ov_staging(target_os: &str, keep: &[String]) {
 /// Copy the minimal CPU-only OpenVINO shared libs into `$OUT_DIR` (which the
 /// build script owns entirely; maturin's out-dir include and the wheel's
 /// package dir both need them flat, no subdirectory). pyproject's
-/// `include = [{ path = "*", from = "out-dir", to = "faster_paddle/" }]`
+/// `include = [{ path = "*", from = "out-dir", to = "readrs/" }]`
 /// packs them beside the extension, where the OS loader finds them without
 /// search-path configuration. Staging in OUT_DIR instead of the source tree
 /// keeps rebuilds clean and the repo free of ~90MB artifacts. Source is
