@@ -55,9 +55,12 @@ details and the execution order are in
 }
 ```
 
-`bounds` keys are box indices in reading order. `text` and `bounds` match the
-JSON contract of the original `paddle-ocr-api` service, so existing consumers
-of that service can use readrs as a drop-in replacement.
+`bounds` keys are box indices `0..n-1` in detection order: boxes sorted
+top-to-bottom, left-to-right on near-equal lines. `text` is the reconstructed
+reading order and can differ from key order (e.g. side-by-side columns).
+`text` and `bounds` match the JSON contract of the original `paddle-ocr-api`
+service, so existing consumers of that service can use readrs as a drop-in
+replacement.
 
 ## Constructor
 

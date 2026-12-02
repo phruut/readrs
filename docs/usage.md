@@ -102,8 +102,9 @@ so they line up with your input.
 `prepare` runs the same preprocessing in one pass and returns the prepared
 image as **PNG bytes**: an 8-bit grayscale PNG when every pixel has equal
 channels (denoise/deskew/binarize always produce gray; `resize` alone keeps
-the input's own colors), RGB otherwise. With every option `False`, bytes are
-returned unchanged; a numpy array is returned as the layout-converted
+the input's own colors), RGB otherwise. With every option `False`, encoded
+bytes are returned unchanged, or decoded to the `(H, W, 3)` array when
+`return_array=True`; a numpy array is returned as the layout-converted
 `(H, W, 3)` array regardless of `return_array` (see
 [api.md](api.md#module-functions)).
 

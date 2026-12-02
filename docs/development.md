@@ -22,9 +22,11 @@ The pipeline faithfully mirrors PaddleOCR's lightweight path:
    decode.
 5. **Reconstruct** reading-order text with dynamic column/line detection.
 
-Detection matches PaddlePaddle at **96 % IoU>0.5** with **0.93 character-level
-similarity** on the recognized text; the residual difference is ONNX Runtime
-vs PaddlePaddle floating-point numerics, not the algorithm.
+A one-time local comparison measured detection matching PaddlePaddle at
+**96 % IoU>0.5** with **0.93 character-level similarity** on the recognized
+text. The artifacts of that comparison are not kept in this repository, so
+treat the numbers as unverified; the residual difference was ONNX Runtime vs
+PaddlePaddle floating-point numerics, not the algorithm.
 
 The PP-OCRv6 ONNX models are exported with `paddle2onnx`. The OpenVINO wheel's
 IR weights are converted from those same files with the pinned OpenVINO

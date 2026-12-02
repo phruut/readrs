@@ -82,7 +82,10 @@ results = engine.ocr_batch([page1, page2], batch_size=4)
 }
 ```
 
-`bounds` is keyed by box index in reading order. `text` and `bounds` match the
+`bounds` is keyed `0..n-1` in detection order (boxes sorted top-to-bottom,
+left-to-right on near-equal lines). `text` is the reconstructed reading order,
+which resolves columns differently, so it need not follow the key order.
+`text` and `bounds` match the
 `paddle-ocr-api` JSON contract. See [docs/api.md](docs/api.md).
 
 ## Models
