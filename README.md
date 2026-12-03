@@ -108,7 +108,7 @@ model. Local layout:
 ```
 
 OpenVINO reads `det.xml`, `det.bin`, `rec.xml`, `rec.bin` from the same
-folders. Build with `--features bundled-tiny`, `bundled-small`,
+folders. Build from a git clone with `--features bundled-tiny`, `bundled-small`,
 `bundled-medium`, or `bundled-all` to embed weights. See
 [docs/development.md](docs/development.md).
 

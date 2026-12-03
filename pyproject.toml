@@ -40,5 +40,5 @@ strip = true
 # resolves relative to plugins.xml). Matches nothing for ORT-only builds.
 include = [{ path = "*", from = "out-dir", to = "readrs/" }]
 # Bundled model bytes (if any, via `--features bundled-*`) live in the
-# extension. Cargo.toml includes the source assets in sdists; duplicating
-# them as wheel data would inflate downloads.
+# extension. Cargo.toml keeps the weights out of sdists; duplicating them as
+# wheel data would inflate downloads.

@@ -44,7 +44,9 @@ maturin build --release        # produce a wheel in target/wheels/
 
 Add `--features bundled-tiny`, `bundled-small`, `bundled-medium`, or
 `bundled-all` to embed weights. The default wheel bundles nothing (code-only;
-sizes download on first use, see the README).
+sizes download on first use, see the README). Bundled builds need a git clone:
+the release source archive leaves out the `.onnx` weights and keeps only the
+small character dictionaries.
 
 Requires a Rust toolchain. ONNX Runtime is fetched automatically by the `ort`
 crate at build time and bundled into the wheel (statically linked into the

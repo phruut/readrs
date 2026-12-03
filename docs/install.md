@@ -107,7 +107,8 @@ so upgrades reuse the files. `engine.config` reports `det_source` and
 `model_dir`, and the resolved `cache_dir`.
 
 To embed weights, build with `--features bundled-tiny`, `bundled-small`,
-`bundled-medium` or `bundled-all`. See
+`bundled-medium` or `bundled-all` from a git clone. The release source archive
+leaves out the `.onnx` weights to keep it small. See
 [development.md](development.md#building-from-source).
 
 ## Upgrading from faster-paddle

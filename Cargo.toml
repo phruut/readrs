@@ -8,8 +8,9 @@ repository = "https://github.com/phruut/readrs"
 # Models are optional at build time. The default wheel bundles nothing
 # (code-only); sizes load from `model_dir`, the local cache, or a one-time
 # download from the GitHub release. Build with `--features bundled-tiny`,
-# `bundled-small`, `bundled-medium`, or `bundled-all` for self-contained wheels.
-include = ["/src/**/*", "/models/**/*", "/build.rs", "/README.md", "/docs/**/*.md", "/benchmarks/**/*.py", "/benchmarks/results/*.jsonl", "/benchmarks/results/*.log", "/pyproject.toml", "/python/**/*.py", "/LICENSE"]
+# `bundled-small`, `bundled-medium`, or `bundled-all` for self-contained wheels
+# from a git clone; the release source archive leaves out the `.onnx` weights.
+include = ["/src/**/*", "/models/**/char_dict.json", "/build.rs", "/README.md", "/docs/**/*.md", "/benchmarks/**/*.py", "/benchmarks/results/*.jsonl", "/benchmarks/results/*.log", "/pyproject.toml", "/python/**/*.py", "/LICENSE"]
 
 [lib]
 name = "readrs"
