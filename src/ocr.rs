@@ -120,21 +120,11 @@ impl Engine {
         rec_pool: usize,
         det_max_side: i64,
     ) -> ort::Result<Self> {
-        let approximate_gelu = std::env::var("OCR_APPROX_GELU")
-            .map(|v| v != "0")
-            .unwrap_or(false);
-        let mempat = std::env::var("OCR_MEMPAT")
-            .map(|v| v != "0")
-            .unwrap_or(false);
-        let prepack = std::env::var("OCR_PREPACK")
-            .map(|v| v != "0")
-            .unwrap_or(true);
-        let rec_spin = std::env::var("OCR_REC_SPIN")
-            .map(|v| v != "0")
-            .unwrap_or(true);
-        let det_spin = std::env::var("OCR_DET_SPIN")
-            .map(|v| v != "0")
-            .unwrap_or(true);
+        let approximate_gelu = crate::env_bool("OCR_APPROX_GELU").unwrap_or(false);
+        let mempat = crate::env_bool("OCR_MEMPAT").unwrap_or(false);
+        let prepack = crate::env_bool("OCR_PREPACK").unwrap_or(true);
+        let rec_spin = crate::env_bool("OCR_REC_SPIN").unwrap_or(true);
+        let det_spin = crate::env_bool("OCR_DET_SPIN").unwrap_or(true);
         let build = |bytes: &[u8],
                      t: usize,
                      spin: bool,

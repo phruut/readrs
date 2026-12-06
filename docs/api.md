@@ -115,7 +115,9 @@ autotuning; benchmark other CPU architectures with
 
 Unless marked otherwise, a variable applies to both wheels; entries marked
 "ORT builds" are read by the ONNX Runtime backend only, "OV builds" by the
-OpenVINO backend only.
+OpenVINO backend only. Boolean flags accept `1`/`0` or `true`/`false`,
+case-insensitive; any other value is ignored with a warning and the flag's
+default applies.
 
 | variable | overrides |
 |---|---|
@@ -131,7 +133,7 @@ OpenVINO backend only.
 | `OCR_DET_UNCLIP_RATIO` | unclip ratio (`det_unclip_ratio`) |
 | `OCR_DET_MAX_CANDIDATES` | candidate box cap (`det_max_candidates`) |
 | `OCR_TEXT_SCORE` | confidence floor (`text_score`) |
-| `OCR_DET_USE_DILATION` | 2x2 mask dilation (`det_use_dilation`), set `0`/`1` |
+| `OCR_DET_USE_DILATION` | 2x2 mask dilation (`det_use_dilation`) |
 | `OCR_MEMPAT` | memory allocation pattern probe (ORT builds) |
 | `OCR_PREPACK` | weight prepacking (ORT builds) |
 | `OCR_DET_SPIN` / `OCR_REC_SPIN` | worker spin during inference (ORT builds) |

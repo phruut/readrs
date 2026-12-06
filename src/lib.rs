@@ -855,7 +855,7 @@ fn parse_bool(raw: &str) -> Option<bool> {
 
 /// Reads a boolean env flag strictly: an unrecognized value is ignored with a
 /// warning so a typo can neither flip nor silently disable a flag.
-fn env_bool(name: &str) -> Option<bool> {
+pub(crate) fn env_bool(name: &str) -> Option<bool> {
     let raw = std::env::var(name).ok()?;
     match parse_bool(&raw) {
         Some(v) => Some(v),

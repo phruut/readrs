@@ -484,6 +484,29 @@ def test_explicit_knobs_beat_env(monkeypatch):
     assert cfg["det_use_dilation"] == 0
 
 
+@requires_ort
+def test_boolean_env_flags_treat_false_as_off(monkeypatch, capfd):
+    for name in (
+        "OCR_APPROX_GELU",
+        "OCR_MEMPAT",
+        "OCR_PREPACK",
+        "OCR_REC_SPIN",
+        "OCR_DET_SPIN",
+    ):
+        monkeypatch.setenv(name, "false")
+    cfg = readrs.OcrEngine(model_size="tiny", threads=2).config
+    assert cfg["approximate_gelu"] == 0
+    assert cfg["det_spin"] == 0
+    assert cfg["rec_spin"] == 0
+
+    # an unknown value keeps a default-on flag on and prints a warning
+    capfd.readouterr()
+    monkeypatch.setenv("OCR_DET_SPIN", "banana")
+    cfg = readrs.OcrEngine(model_size="tiny", threads=2).config
+    assert cfg["det_spin"] == 1
+    assert "ignoring OCR_DET_SPIN" in capfd.readouterr().err
+
+
 def test_each_det_knob_alone_shifts_output():
     # det_box_thresh, det_unclip_ratio and det_use_dilation each change the
     # end-to-end result on their own (they were previously only compared as a
