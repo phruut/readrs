@@ -142,7 +142,7 @@ default applies.
 | `OV_NUM_STREAMS` | OpenVINO streams for the compiled models (OV builds; default 1 for the detector and `min(pool, 4)` for recognition) |
 | `READRS_MODEL_DIR` | default `model_dir` |
 | `READRS_CACHE_DIR` | default `cache_dir` |
-| `READRS_RELEASE_BASE` | download base URL (local mirror). Assets are fetched from `{base}/{models tag}/{asset}` (default tag `models-v1`), e.g. `ppocrv6_tiny_det.onnx` or `ppocrv6_tiny_det.xml`; a trailing `/` is ignored. |
+| `READRS_RELEASE_BASE` | download base URL (local mirror). Assets are fetched from `{base}/{models tag}/{asset}` (default tag `models-v1`), e.g. `ppocrv6_tiny_det.onnx` or `ppocrv6_tiny_det.xml`; a trailing `/` is ignored. Mirrors must serve the official assets byte-for-byte; downloads and cache hits are SHA-256 verified. |
 | `OV_IR_DIR` | IR weight directory for `backend="ov"` (an explicit `model_dir` argument wins over it) |
 
 ## Parallelism

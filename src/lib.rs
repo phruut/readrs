@@ -207,6 +207,115 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASE_BASE: &str = "https://github.com/phruut/readrs/releases/download";
 const MODELS_TAG: &str = "models-v1";
 
+/// SHA-256 of every asset in the pinned `models-v1` release. Downloads and
+/// cache hits must match before use. Update this table whenever the Models
+/// workflow publishes new assets.
+const MODEL_SHA256: &[(&str, &str)] = &[
+    (
+        "ppocrv6_tiny_det.onnx",
+        "1130258b70c53bfd52c69cb330f4bb327387f6ae866715426696bda682c6d8bd",
+    ),
+    (
+        "ppocrv6_tiny_rec.onnx",
+        "63e9e23c26f77daf61ade813ad3b3b25283a4ddd229adfe227ff9ad48b68da75",
+    ),
+    (
+        "ppocrv6_small_det.onnx",
+        "e329e5ded07217ead4b2f7130dd64de51efb9582cf76fa2970e980dcaa4a03e1",
+    ),
+    (
+        "ppocrv6_small_rec.onnx",
+        "606468a6c4702e3e54ebef96bca85a5be0f83a48eadf89b28256f701693d0242",
+    ),
+    (
+        "ppocrv6_medium_det.onnx",
+        "ff6cc6b15f11ce78bc93d3e13e6d838e6b95d693b7eeec83a85bd525019abb9a",
+    ),
+    (
+        "ppocrv6_medium_rec.onnx",
+        "4078550da8485aaef1aac6fcb7078ff829150b3297b4ec0bee004127558ea887",
+    ),
+    (
+        "ppocrv6_tiny_det.xml",
+        "955b0a99a532e0a8170a225c82e0d561ae54b3ae39a6a2ef82f5f2cf54368634",
+    ),
+    (
+        "ppocrv6_tiny_det.bin",
+        "cedfa625a6e309b326edba0d23feab1b8b31db2550105dc5831a17c6dcf5f2a7",
+    ),
+    (
+        "ppocrv6_tiny_rec.xml",
+        "c8c3f054ede50eec439d72a1e414ffee2852b021089dfdd9de6ab14266070c5f",
+    ),
+    (
+        "ppocrv6_tiny_rec.bin",
+        "54d0579cf27669c97ed9c1766c04492a6481b5c6a76127c2b17aa5f6d7641b44",
+    ),
+    (
+        "ppocrv6_small_det.xml",
+        "0cd843e0f52a35e39b386bc28cdb59c8612e56ba362a4cacc611b269c57f2926",
+    ),
+    (
+        "ppocrv6_small_det.bin",
+        "08e7d5c883d85504372653fdf4fa6dc1c5a018c9713b674a2e7b4987861d32fd",
+    ),
+    (
+        "ppocrv6_small_rec.xml",
+        "cbf5b7578a05467a8c89581adf4f89c2d6775112ba6eed5dc46c18f78bdd3bc0",
+    ),
+    (
+        "ppocrv6_small_rec.bin",
+        "7c18f842f899a80cf538c04e60602e7e9c8ad3ba927262073fb714821003009d",
+    ),
+    (
+        "ppocrv6_medium_det.xml",
+        "24aa2206113584ca20eb6101d3d0f26386871bfae05dccff4d24355cf6cd4fb8",
+    ),
+    (
+        "ppocrv6_medium_det.bin",
+        "80c79fe16f6d2926011c6398374ba267115a13f428caafc371ac65ee8eed3184",
+    ),
+    (
+        "ppocrv6_medium_rec.xml",
+        "74dee59102d15ddb7cd19575fbc580d4b12c7efb64ed5b5ff36abfe2395b35bc",
+    ),
+    (
+        "ppocrv6_medium_rec.bin",
+        "d76bb3a0f4497a83af1e9180c9ed680f7c8df71353f40b4b72c361790f5804d7",
+    ),
+];
+
+/// Pinned digest for one release asset, or `None` for an unknown asset.
+fn expected_sha256(asset: &str) -> Option<&'static str> {
+    MODEL_SHA256
+        .iter()
+        .find(|(name, _)| *name == asset)
+        .map(|(_, hash)| *hash)
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Fail closed on an unknown asset or a digest mismatch.
+fn verify_weights(asset: &str, bytes: &[u8]) -> Result<(), String> {
+    let expected =
+        expected_sha256(asset).ok_or_else(|| format!("no pinned SHA-256 for asset {asset}"))?;
+    let actual = sha256_hex(bytes);
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!("expected {expected}, got {actual}"))
+    }
+}
+
 fn parse_dict(json: &str) -> Vec<String> {
     serde_json::from_str(json).expect("embedded char_dict.json is valid")
 }
@@ -500,7 +609,8 @@ fn write_cache_file(cache_dir: &std::path::Path, filename: &str, bytes: &[u8]) -
 
 /// Cache hit or one-time download of one weights file. Returns the bytes and
 /// `cached`/`downloaded` from a single cache probe, so a concurrent writer's
-/// file can never masquerade as a fresh download in `config`.
+/// file can never masquerade as a fresh download in `config`. Cache hits and
+/// downloads must match the pinned SHA-256 for `asset`.
 fn fetch_cached_with_hint(
     cache_dir: &std::path::Path,
     filename: &str,
@@ -511,13 +621,21 @@ fn fetch_cached_with_hint(
     let path = cache_dir.join(filename);
     if let Ok(bytes) = std::fs::read(&path) {
         if plausible_weights(filename, &bytes) {
-            return Ok((bytes, "cached"));
+            match verify_weights(asset, &bytes) {
+                Ok(()) => return Ok((bytes, "cached")),
+                Err(e) => eprintln!(
+                    "[readrs] ignoring cached {} ({} bytes): {e}; refetching",
+                    path.display(),
+                    bytes.len()
+                ),
+            }
+        } else {
+            eprintln!(
+                "[readrs] ignoring invalid cached {} ({} bytes): refetching",
+                path.display(),
+                bytes.len()
+            );
         }
-        eprintln!(
-            "[readrs] ignoring invalid cached {} ({} bytes): refetching",
-            path.display(),
-            bytes.len()
-        );
     }
     std::fs::create_dir_all(cache_dir)
         .map_err(|e| PyRuntimeError::new_err(format!("cannot create cache dir: {e}")))?;
@@ -545,6 +663,11 @@ fn fetch_cached_with_hint(
         return Err(PyRuntimeError::new_err(format!(
             "downloaded {size} model from {url} looks invalid ({} bytes)",
             bytes.len()
+        )));
+    }
+    if let Err(e) = verify_weights(asset, &bytes) {
+        return Err(PyRuntimeError::new_err(format!(
+            "downloaded {size} model from {url} failed SHA-256 verification: {e}"
         )));
     }
     write_cache_file(cache_dir, filename, &bytes)?;
@@ -1998,6 +2121,31 @@ mod tests {
         assert!(!plausible_weights("det.xml", b"<?xml version=\"1.0\"?>"));
         assert!(plausible_weights("det.bin", &vec![7u8; 256 * 1024]));
         assert!(!plausible_weights("det.bin", &vec![7u8; 1024]));
+    }
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn model_checksums_are_complete_and_well_formed() {
+        assert_eq!(MODEL_SHA256.len(), 18);
+        for (asset, hash) in MODEL_SHA256 {
+            assert!(asset.starts_with("ppocrv6_"), "{asset}");
+            assert_eq!(hash.len(), 64, "{asset}");
+            assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{asset}");
+            assert!(expected_sha256(asset).is_some(), "{asset}");
+        }
+    }
+
+    #[test]
+    fn verify_weights_rejects_unknown_assets_and_mismatches() {
+        assert!(verify_weights("unknown.onnx", b"bytes").is_err());
+        assert!(verify_weights("ppocrv6_tiny_det.onnx", b"bytes").is_err());
     }
 
     #[test]

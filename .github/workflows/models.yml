@@ -4,7 +4,9 @@ name: Models
 # assets from `releases/download/{MODELS_TAG}/...` (see MODELS_TAG in
 # src/lib.rs), so this release is created once and reused by every library
 # version; version tags published by CI carry wheels only. Re-run this
-# whenever models/ or the staged asset set changes.
+# whenever models/ or the staged asset set changes. After publishing changed
+# assets, update MODEL_SHA256 in src/lib.rs; the runtime verifies every
+# download against that table.
 on:
   workflow_dispatch:
 

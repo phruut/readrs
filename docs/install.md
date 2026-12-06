@@ -82,9 +82,14 @@ reports the linked runtime.
 
 ## Models and offline use
 
-The code-only wheel downloads a model size on first use and caches it. To stay
-fully offline, put the files in a local folder and pass `model_dir`, or set
-`READRS_MODEL_DIR`.
+The code-only wheel downloads a model size on first use and caches it. Official
+downloads and cache hits are checked against a pinned SHA-256 before use. A
+custom `READRS_RELEASE_BASE` mirror must serve the official assets
+byte-for-byte; put custom weights in `model_dir` instead. Local `model_dir`
+files are trusted and never rewritten.
+
+To stay fully offline, put the files in a local folder and pass `model_dir`, or
+set `READRS_MODEL_DIR`.
 
 ONNX layout:
 

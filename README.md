@@ -102,7 +102,8 @@ which resolves columns differently, so it need not follow the key order.
 Resolution order: `model_dir` (`READRS_MODEL_DIR`) > bundled > cache >
 download. The default cache is `.../readrs/v<version>`; `cache_dir`
 (`READRS_CACHE_DIR`) overrides it. `engine.config` reports the source per
-model. Local layout:
+model. Official downloads are checked against a pinned SHA-256 before they are
+cached. Local layout:
 
 ```
 {model_dir}/{size}/det.onnx

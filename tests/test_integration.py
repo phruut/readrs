@@ -833,8 +833,9 @@ def test_mirror_download_lands_in_cache_and_is_reused(tmp_path, monkeypatch):
         )
         assert (again.config["det_source"], again.config["rec_source"]) == ("cached", "cached")
 
-        # corrupt entry (right size, wrong magic) -> refetched, rec stays cached
-        (cache / "tiny" / "det.onnx").write_bytes(b"\x00" * 2_000_000)
+        # corrupt entry (right magic and plausible size, wrong content) ->
+        # checksum failure, refetched; rec stays cached
+        (cache / "tiny" / "det.onnx").write_bytes(b"\x08" + b"\x00" * 1_999_999)
         monkeypatch.setenv(
             "READRS_RELEASE_BASE", f"http://127.0.0.1:{server.server_port}/"
         )
@@ -848,6 +849,39 @@ def test_mirror_download_lands_in_cache_and_is_reused(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
     assert sorted(p.name for p in (cache / "tiny").iterdir()) == ["det.onnx", "rec.onnx"]
+
+
+@requires_ort
+def test_mirror_download_rejects_wrong_checksum(tmp_path, monkeypatch):
+    """A plausible-size but wrong asset is rejected before it reaches the cache."""
+    asset_root = tmp_path / "mirror" / MODELS_TAG
+    asset_root.mkdir(parents=True)
+    for asset in ("ppocrv6_tiny_det.onnx", "ppocrv6_tiny_rec.onnx"):
+        # right ONNX magic and plausible size, wrong bytes
+        (asset_root / asset).write_bytes(b"\x08" + b"\x00" * 1_999_999)
+
+    cache = tmp_path / "cache"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    server = _serve_directory(asset_root.parent)
+    try:
+        monkeypatch.setenv(
+            "READRS_RELEASE_BASE", f"http://127.0.0.1:{server.server_port}/"
+        )
+        try:
+            eng = readrs.OcrEngine(
+                model_size="tiny", threads=2, model_dir=str(empty), cache_dir=str(cache)
+            )
+        except RuntimeError as e:
+            assert "SHA-256" in str(e), e
+        else:
+            assert eng.config["det_source"] == "bundled", eng.config
+            pytest.skip("bundled-all wheel resolves weights before the mirror")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert not (cache / "tiny" / "det.onnx").exists()
+    assert not (cache / "tiny" / "rec.onnx").exists()
 
 
 @requires_ort

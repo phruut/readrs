@@ -1212,6 +1212,7 @@ dependencies = [
  "ort",
  "pyo3",
  "rayon",
+ "ring",
  "serde",
  "serde_json",
  "ureq 2.12.1",

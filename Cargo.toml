@@ -66,6 +66,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # runtime download of sizes that aren't bundled; rustls to stay openssl-free
 ureq = { version = "2", default-features = false, features = ["tls"] }
+# SHA-256 for downloaded model weights. `ring` is already in the tree through
+# rustls, so this adds no new transitive crate.
+ring = "0.17"
 dirs = "5"
 # see `openvino-backend` feature above; opt-in only. Pinned exactly:
 # `set_core_properties` in src/ov_backend.rs recovers `Core`'s raw pointer
