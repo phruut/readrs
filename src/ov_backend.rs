@@ -44,9 +44,12 @@ use std::sync::{
     Arc,
 };
 
-/// Static rec width buckets. Cover the full `rec_width` range (floor 64 ..
-/// `REC_MAX_W` 3200) so no crop is ever downsampled into a smaller tensor —
-/// tensor widths always match what the ORT backend would compute.
+/// Static rec width buckets. They cover the full `rec_width` range (floor 64
+/// .. `REC_MAX_W` 3200), but the smallest bucket is 320: short crops pad to
+/// 320 and run a wider tensor than the ORT path would use. CTC ignores the
+/// trailing blanks, so results are unchanged. Narrower buckets (64/96/128/192)
+/// are deliberately left out of 2.0; each adds a compiled model and startup
+/// memory. Revisit with measurements.
 pub const REC_BUCKETS: [usize; 7] = [320, 640, 960, 1280, 1600, 2240, 3200];
 
 /// Bucket index for a recognition width (ceiling into `REC_BUCKETS`).

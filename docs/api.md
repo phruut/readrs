@@ -93,7 +93,7 @@ OcrEngine(
 | `model_dir` | `READRS_MODEL_DIR` | Directory with local weights. Each needed size falls back to bundled weights (if built in), then cache, then a one-time download. Local files win, so a code-only build stays fully offline. |
 | `cache_dir` | `READRS_CACHE_DIR` | Download cache root (`{cache_dir}/{size}/`, unversioned). Defaults to the OS cache (`.../readrs/v<VERSION>`). |
 | `det_min_side` | `736` | Minimum detector short side (nonnegative). Set `0` to disable minimum-side upscaling. Dimensions are still rounded to multiples of 32. |
-| `rec_min_width` | 64 tiny, 96 small, 320 medium | Recognition padding floor. Set `320` for the reference padding behavior. Shorter padding changes context and can change text/confidence; validate your languages and documents when migrating. Valid range 64-3200. |
+| `rec_min_width` | 64 tiny, 96 small, 320 medium | Recognition padding floor. Set `320` for the reference padding behavior. Shorter padding changes context and can change text/confidence; validate your languages and documents when migrating. Valid range 64-3200. OpenVINO's smallest compiled bucket is 320, so values below 320 do not shrink the recognition tensor. |
 | `det_thresh` | `0.2` | Detection probability-map threshold, `0.0`-`1.0`. |
 | `det_box_thresh` | 0.40 tiny, 0.45 small/medium | Minimum box score for a detected box, `0.0`-`1.0`. |
 | `det_unclip_ratio` | `1.4` | Box expansion ratio (`unclip`), `0.0`-`5.0`. |
@@ -160,7 +160,8 @@ default applies.
 - Input tensor buffers are reused. Recognition budgets include actual padding.
 - The OpenVINO backend differs: recognition uses a worker pool (default 2,
   `REC_POOL`) with one statically compiled model per width bucket and no sparse
-  wide-line pool, and stream counts come from `OV_NUM_STREAMS`.
+  wide-line pool, and stream counts come from `OV_NUM_STREAMS`. The smallest
+  bucket is 320, so short crops pad to 320; CTC ignores the trailing blanks.
 
 Calls release the GIL. Inference on a shared engine is serialized; decode and
 layout can overlap. Independent engines have independent CPU budgets, so set

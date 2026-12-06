@@ -70,6 +70,13 @@ not kept, and the committed benchmark harnesses run ONNX Runtime only. Treat the
 range as a direction, not a guarantee. Run `benchmarks/cpu_latency.py` on your
 own CPU before choosing.
 
+OpenVINO recognition compiles one static model per width bucket. The smallest
+bucket is 320 px, so crops narrower than that pad to 320. The padding sits on
+the right and CTC ignores trailing blanks, so the text is unchanged. Narrower
+64/96/128/192 buckets were left out of 2.0 on purpose: each adds another
+compiled model, with more startup time and memory. Add them only with measured
+latency data.
+
 The ONNX Runtime build links ONNX Runtime 1.28.0. `readrs.__runtime_build__`
 reports the linked runtime.
 
