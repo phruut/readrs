@@ -609,12 +609,14 @@ fn strip_macho_signature_in(data: &mut Vec<u8>) -> Result<bool, String> {
             .ok_or_else(|| format!("invalid load command size {cmdsize} at offset {off}"))?;
         match cmd & 0x7fff_ffff {
             LC_SEGMENT_64 => {
-                let name = data.get(off + 8..off + 24).ok_or("segment ends inside header")?;
+                let name = data
+                    .get(off + 8..off + 24)
+                    .ok_or("segment ends inside header")?;
                 if name.starts_with(b"__LINKEDIT")
                     && name[10..].iter().all(|b| *b == 0 || *b == b' ')
                 {
-                    let lo = u64::from(word(data, off + 40)?)
-                        | (u64::from(word(data, off + 44)?) << 32);
+                    let lo =
+                        u64::from(word(data, off + 40)?) | (u64::from(word(data, off + 44)?) << 32);
                     linkedit_fileoff = Some(lo);
                     linkedit_filesize_at = off + 48;
                 }
@@ -627,7 +629,9 @@ fn strip_macho_signature_in(data: &mut Vec<u8>) -> Result<bool, String> {
                 content_end = content_end.max(symoff + 16 * nsyms).max(stroff + strsize);
             }
             LC_DYSYMTAB => {
-                let w = |i: usize| -> Result<u64, String> { Ok(u64::from(word(data, off + 8 + 4 * i)?)) };
+                let w = |i: usize| -> Result<u64, String> {
+                    Ok(u64::from(word(data, off + 8 + 4 * i)?))
+                };
                 content_end = content_end
                     .max(w(6)? + 8 * w(7)?) // tocoff, ntoc
                     .max(w(8)? + 56 * w(9)?) // modtaboff, nmodtab
@@ -638,12 +642,14 @@ fn strip_macho_signature_in(data: &mut Vec<u8>) -> Result<bool, String> {
             }
             LC_DYLD_INFO => {
                 for i in 0..5 {
-                    content_end = content_end
-                        .max(data_end(data, off + 8 + 8 * i)?);
+                    content_end = content_end.max(data_end(data, off + 8 + 8 * i)?);
                 }
             }
-            LC_FUNCTION_STARTS | LC_DATA_IN_CODE | LC_DYLIB_CODE_SIGN_DRS
-            | LC_LINKER_OPTIMIZATION_HINT | LC_DYLD_CHAINED_FIXUPS => {
+            LC_FUNCTION_STARTS
+            | LC_DATA_IN_CODE
+            | LC_DYLIB_CODE_SIGN_DRS
+            | LC_LINKER_OPTIMIZATION_HINT
+            | LC_DYLD_CHAINED_FIXUPS => {
                 let start = u64::from(word(data, off + 8)?);
                 if start > 0 {
                     content_end = content_end.max(start + u64::from(word(data, off + 12)?));
@@ -716,8 +722,7 @@ fn strip_macho_signature_in(data: &mut Vec<u8>) -> Result<bool, String> {
     } else {
         linkedit_filesize_at
     };
-    data[filesize_at..filesize_at + 4]
-        .copy_from_slice(&(new_size as u32).to_le_bytes());
+    data[filesize_at..filesize_at + 4].copy_from_slice(&(new_size as u32).to_le_bytes());
     data[filesize_at + 4..filesize_at + 8]
         .copy_from_slice(&((new_size >> 32) as u32).to_le_bytes());
     // Now drop the signature payload and the trailing gap after it: the file
@@ -1035,7 +1040,11 @@ mod tests {
         let mut out = macho_with(&data, 0x140);
         let cs_off = 32 + 72 + 24;
         assert!(strip_macho_signature_in(&mut out).unwrap());
-        assert_eq!(out.len(), 0x120, "file must be truncated at the signature start");
+        assert_eq!(
+            out.len(),
+            0x120,
+            "file must be truncated at the signature start"
+        );
         // The command region shrank by one 16-byte LC.
         let ncmds = u32::from_le_bytes(out[16..20].try_into().unwrap());
         let sizeofcmds = u32::from_le_bytes(out[20..24].try_into().unwrap());

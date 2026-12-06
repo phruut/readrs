@@ -11,9 +11,8 @@ import textwrap
 
 import numpy as np
 import pytest
-from PIL import Image
-
 import readrs
+from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = os.path.join(HERE, "fixtures", "document.png")

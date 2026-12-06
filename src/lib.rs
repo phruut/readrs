@@ -213,7 +213,9 @@ fn parse_dict(json: &str) -> Vec<String> {
 
 fn parse_dict_owned(json: &str, size: &str) -> PyResult<Vec<String>> {
     serde_json::from_str(json).map_err(|e| {
-        PyValueError::new_err(format!("invalid char_dict.json for {size:?} in model_dir: {e}"))
+        PyValueError::new_err(format!(
+            "invalid char_dict.json for {size:?} in model_dir: {e}"
+        ))
     })
 }
 
@@ -268,11 +270,7 @@ fn resolve_model_dir(explicit: Option<&str>) -> Option<std::path::PathBuf> {
 /// A file too small to be real weights (a placeholder or git-lfs pointer) is
 /// ignored with a warning instead of silently shadowing bundled/cached weights.
 #[cfg(feature = "ort-backend")]
-fn local_model_bytes(
-    dir: Option<&std::path::Path>,
-    size: &str,
-    filename: &str,
-) -> Option<Vec<u8>> {
+fn local_model_bytes(dir: Option<&std::path::Path>, size: &str, filename: &str) -> Option<Vec<u8>> {
     let path = dir?.join(size).join(filename);
     let bytes = std::fs::read(&path).ok()?;
     if bytes.len() > 1024 {
@@ -334,11 +332,14 @@ fn resolve_det(
 }
 
 #[cfg(feature = "ort-backend")]
+type ResolvedRec = (Cow<'static, [u8]>, Vec<String>, &'static str);
+
+#[cfg(feature = "ort-backend")]
 fn resolve_rec(
     size: &str,
     model_dir: Option<&std::path::Path>,
     cache_root: &std::path::Path,
-) -> PyResult<(Cow<'static, [u8]>, Vec<String>, &'static str)> {
+) -> PyResult<ResolvedRec> {
     let dict = match local_dict(model_dir, size) {
         Some(json) => parse_dict_owned(&json, size)?,
         None => parse_dict(if size == "tiny" { TINY_DICT } else { BIG_DICT }),
@@ -384,9 +385,7 @@ fn cache_root(custom: Option<&std::path::Path>) -> PyResult<std::path::PathBuf> 
         return Ok(p.to_path_buf());
     }
     dirs::cache_dir()
-        .ok_or_else(|| {
-            PyRuntimeError::new_err("cannot determine a cache directory for models")
-        })
+        .ok_or_else(|| PyRuntimeError::new_err("cannot determine a cache directory for models"))
         .map(|d| d.join("readrs").join(format!("v{VERSION}")))
 }
 
@@ -663,10 +662,7 @@ fn image_from_numpy(obj: &Bound<'_, PyAny>, colorspace: ColorSpace) -> Result<Im
     let untyped = obj
         .downcast::<PyUntypedArray>()
         .map_err(|_| "expected a numpy array".to_string())?;
-    if !untyped
-        .dtype()
-        .is_equiv_to(&numpy::dtype::<u8>(obj.py()))
-    {
+    if !untyped.dtype().is_equiv_to(&numpy::dtype::<u8>(obj.py())) {
         return Err("expected a uint8 numpy array (dtype uint8)".to_string());
     }
     let shape = untyped.shape().to_vec();
@@ -696,9 +692,9 @@ fn image_from_numpy(obj: &Bound<'_, PyAny>, colorspace: ColorSpace) -> Result<Im
     if !view.is_c_contiguous() {
         return Err("array must be C-contiguous; try np.ascontiguousarray(arr)".to_string());
     }
-    let flat = view.as_slice().map_err(|_| {
-        "array must be C-contiguous; try np.ascontiguousarray(arr)".to_string()
-    })?;
+    let flat = view
+        .as_slice()
+        .map_err(|_| "array must be C-contiguous; try np.ascontiguousarray(arr)".to_string())?;
     if flat.len() != h * w * channels {
         return Err(format!(
             "array data length {} does not match shape {shape:?}",
@@ -709,7 +705,7 @@ fn image_from_numpy(obj: &Bound<'_, PyAny>, colorspace: ColorSpace) -> Result<Im
     let data = match channels {
         1 => {
             let mut data = vec![0u8; n];
-            for (px, &g) in data.chunks_exact_mut(3).zip(flat.iter()) {
+            for (px, &g) in data.as_chunks_mut::<3>().0.iter_mut().zip(flat.iter()) {
                 px[0] = g;
                 px[1] = g;
                 px[2] = g;
@@ -719,14 +715,14 @@ fn image_from_numpy(obj: &Bound<'_, PyAny>, colorspace: ColorSpace) -> Result<Im
         3 if !bgr => flat.to_vec(),
         3 => {
             let mut data = flat.to_vec();
-            for px in data.chunks_exact_mut(3) {
+            for px in data.as_chunks_mut::<3>().0 {
                 px.swap(0, 2);
             }
             data
         }
         _ => {
             let mut data = Vec::with_capacity(n);
-            for px in flat.chunks_exact(4) {
+            for px in flat.as_chunks::<4>().0 {
                 if bgr {
                     data.extend_from_slice(&[px[2], px[1], px[0]]);
                 } else {
@@ -1045,8 +1041,7 @@ fn new_engine(
     #[cfg(feature = "ort-backend")]
     {
         let (det_bytes, det_source) = resolve_det(det_size, dir.as_deref(), cache.as_path())?;
-        let (rec_bytes, dict, rec_source) =
-            resolve_rec(rec_size, dir.as_deref(), cache.as_path())?;
+        let (rec_bytes, dict, rec_source) = resolve_rec(rec_size, dir.as_deref(), cache.as_path())?;
         let rb = rec_batch.unwrap_or(ocr::DEFAULT_REC_BATCH);
         let mut engine = BackendEngine::Ort(
             Engine::from_memory(
@@ -1110,7 +1105,10 @@ fn new_ov_engine(
     // ONNX. Explicit `model_dir` beats `OV_IR_DIR` (constructor beats env),
     // which beats the `READRS_MODEL_DIR` fallback.
     let ir_dir = resolve_ir_dir(explicit_dir, model_dir);
-    let dict = match ir_dir.as_deref().and_then(|d| local_dict(Some(d), rec_size)) {
+    let dict = match ir_dir
+        .as_deref()
+        .and_then(|d| local_dict(Some(d), rec_size))
+    {
         Some(json) => parse_dict_owned(&json, rec_size)?,
         None => parse_dict(if rec_size == "tiny" {
             TINY_DICT
@@ -1120,14 +1118,34 @@ fn new_ov_engine(
     };
     let (det_xml_asset, det_bin_asset) = ir_det_assets(det_size);
     let (rec_xml_asset, rec_bin_asset) = ir_rec_assets(rec_size);
-    let (det_xml, det_src) =
-        ir_file_resolved(ir_dir.as_deref(), det_size, "det.xml", det_xml_asset, cache_root)?;
-    let (det_bin, _) =
-        ir_file_resolved(ir_dir.as_deref(), det_size, "det.bin", det_bin_asset, cache_root)?;
-    let (rec_xml, rec_src) =
-        ir_file_resolved(ir_dir.as_deref(), rec_size, "rec.xml", rec_xml_asset, cache_root)?;
-    let (rec_bin, _) =
-        ir_file_resolved(ir_dir.as_deref(), rec_size, "rec.bin", rec_bin_asset, cache_root)?;
+    let (det_xml, det_src) = ir_file_resolved(
+        ir_dir.as_deref(),
+        det_size,
+        "det.xml",
+        det_xml_asset,
+        cache_root,
+    )?;
+    let (det_bin, _) = ir_file_resolved(
+        ir_dir.as_deref(),
+        det_size,
+        "det.bin",
+        det_bin_asset,
+        cache_root,
+    )?;
+    let (rec_xml, rec_src) = ir_file_resolved(
+        ir_dir.as_deref(),
+        rec_size,
+        "rec.xml",
+        rec_xml_asset,
+        cache_root,
+    )?;
+    let (rec_bin, _) = ir_file_resolved(
+        ir_dir.as_deref(),
+        rec_size,
+        "rec.bin",
+        rec_bin_asset,
+        cache_root,
+    )?;
     let mut engine = BackendEngine::Ov(
         ov_backend::OvEngine::from_files(
             det_size,
@@ -1312,10 +1330,7 @@ fn run_ocr_batch(
                 .collect()
         });
         let (imgs, transforms): (Vec<_>, Vec<_>) = prepared?.into_iter().unzip();
-        let results = engine
-            .lock()
-            .map_err(|e| e.to_string())?
-            .run_many(&imgs)?;
+        let results = engine.lock().map_err(|e| e.to_string())?.run_many(&imgs)?;
         output.extend(workers.install(|| {
             results
                 .into_par_iter()
@@ -1340,19 +1355,13 @@ fn run_rec(engine: &Mutex<BackendEngine>, raws: &[RawInput]) -> Result<Vec<(Stri
             .map(|(i, raw)| raw_to_image(raw).map_err(|e| format!("crop {i}: {e}")))
             .collect()
     });
-    engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .rec(&imgs?)
+    engine.lock().map_err(|e| e.to_string())?.rec(&imgs?)
 }
 
 /// Detect text boxes without recognizing; boxes are in source-image coordinates.
 fn run_det(engine: &Mutex<BackendEngine>, raw: &RawInput) -> Result<Vec<[i32; 4]>, String> {
     let img = raw_to_image(raw)?;
-    engine
-        .lock()
-        .map_err(|e| e.to_string())?
-        .det(&img)
+    engine.lock().map_err(|e| e.to_string())?.det(&img)
 }
 
 fn build_dict<'py>(py: Python<'py>, raw: RawResult) -> PyResult<Bound<'py, PyDict>> {
@@ -1588,7 +1597,8 @@ impl OcrEngine {
         let boxes = py
             .allow_threads(|| run_det(&self.inner, &raw))
             .map_err(PyRuntimeError::new_err)?;
-        boxes.into_iter()
+        boxes
+            .into_iter()
             .map(|b| {
                 let d = PyDict::new(py);
                 d.set_item("topLeftCoord", PyTuple::new(py, [b[0], b[1]])?)?;
@@ -1740,11 +1750,7 @@ impl OcrEngine {
         let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
         let out = py
             .allow_threads(|| {
-                let workers = self
-                    .inner
-                    .lock()
-                    .map_err(|e| e.to_string())?
-                    .workers();
+                let workers = self.inner.lock().map_err(|e| e.to_string())?.workers();
                 workers.install(|| prepare_raw(&raw, opts, return_array))
             })
             .map_err(PyRuntimeError::new_err)?;
@@ -1770,8 +1776,23 @@ fn default_engine() -> PyResult<&'static Mutex<BackendEngine>> {
         return Ok(e);
     }
     let built = new_engine(
-        default_backend(), "tiny", None, None, None, None, None, None, None, None, None, None, None,
-        None, None, None, None,
+        default_backend(),
+        "tiny",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
     )?;
     Ok(DEFAULT_ENGINE.get_or_init(|| Mutex::new(built.0)))
 }
@@ -1993,7 +2014,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|name| name.ends_with(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

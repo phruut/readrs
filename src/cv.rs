@@ -273,15 +273,16 @@ fn get_perspective(src: &[Pt; 4], dst: &[Pt; 4]) -> [f64; 9] {
         if d.abs() < 1e-12 {
             continue;
         }
-        for c in col..9 {
-            a[col][c] /= d;
+        for v in a[col].iter_mut().skip(col) {
+            *v /= d;
         }
-        for r in 0..8 {
+        let pivot = a[col];
+        for (r, row) in a.iter_mut().enumerate() {
             if r != col {
-                let f = a[r][col];
+                let f = row[col];
                 if f != 0.0 {
-                    for c in col..9 {
-                        a[r][c] -= f * a[col][c];
+                    for (c, v) in row.iter_mut().enumerate().skip(col) {
+                        *v -= f * pivot[c];
                     }
                 }
             }

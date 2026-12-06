@@ -14,7 +14,7 @@ pub struct Bound {
     pub confidence: f32,
 }
 
-fn median(v: &mut Vec<f64>) -> f64 {
+fn median(v: &mut [f64]) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let n = v.len();
     if n == 0 {
@@ -70,14 +70,37 @@ pub fn extract_text_and_bounds(results: &[OcrResult]) -> (String, Vec<(usize, Bo
     // boxes as (x1,y1,x2,y2)
     let boxes: Vec<(f64, f64, f64, f64)> = results
         .iter()
-        .map(|r| (r.box4[0] as f64, r.box4[1] as f64, r.box4[2] as f64, r.box4[3] as f64))
+        .map(|r| {
+            (
+                r.box4[0] as f64,
+                r.box4[1] as f64,
+                r.box4[2] as f64,
+                r.box4[3] as f64,
+            )
+        })
         .collect();
 
     // dynamic thresholds
-    let mut heights: Vec<f64> = boxes.iter().map(|b| b.3 - b.1).filter(|&h| h > 0.0).collect();
-    let widths: Vec<f64> = boxes.iter().map(|b| b.2 - b.0).filter(|&w| w > 0.0).collect();
-    let y_threshold = if heights.is_empty() { 20.0 } else { median(&mut heights) * 0.8 };
-    let x_gap_threshold = if widths.is_empty() { 50.0 } else { mean(&widths) * 0.5 };
+    let mut heights: Vec<f64> = boxes
+        .iter()
+        .map(|b| b.3 - b.1)
+        .filter(|&h| h > 0.0)
+        .collect();
+    let widths: Vec<f64> = boxes
+        .iter()
+        .map(|b| b.2 - b.0)
+        .filter(|&w| w > 0.0)
+        .collect();
+    let y_threshold = if heights.is_empty() {
+        20.0
+    } else {
+        median(&mut heights) * 0.8
+    };
+    let x_gap_threshold = if widths.is_empty() {
+        50.0
+    } else {
+        mean(&widths) * 0.5
+    };
 
     // centers
     let centers: Vec<f64> = boxes.iter().map(|b| (b.0 + b.2) / 2.0).collect();
@@ -87,9 +110,8 @@ pub fn extract_text_and_bounds(results: &[OcrResult]) -> (String, Vec<(usize, Bo
     unique_centers.sort_by(|a, b| a.partial_cmp(b).unwrap());
     unique_centers.dedup();
 
-    let column_assignments: Vec<Vec<usize>>;
-    if unique_centers.len() <= 1 {
-        column_assignments = vec![(0..boxes.len()).collect()];
+    let column_assignments: Vec<Vec<usize>> = if unique_centers.len() <= 1 {
+        vec![(0..boxes.len()).collect()]
     } else {
         let diffs: Vec<f64> = (0..unique_centers.len() - 1)
             .map(|i| unique_centers[i + 1] - unique_centers[i])
@@ -127,8 +149,8 @@ pub fn extract_text_and_bounds(results: &[OcrResult]) -> (String, Vec<(usize, Bo
             }
             assigns[assigned].push(j);
         }
-        column_assignments = assigns;
-    }
+        assigns
+    };
 
     // items per column: (y1, x1, text, box)
     struct Item {
@@ -151,7 +173,11 @@ pub fn extract_text_and_bounds(results: &[OcrResult]) -> (String, Vec<(usize, Bo
                 x2: boxes[j].2,
             })
             .collect();
-        items.sort_by(|a, b| a.y1.partial_cmp(&b.y1).unwrap().then(a.x1.partial_cmp(&b.x1).unwrap()));
+        items.sort_by(|a, b| {
+            a.y1.partial_cmp(&b.y1)
+                .unwrap()
+                .then(a.x1.partial_cmp(&b.x1).unwrap())
+        });
         column_items.push(items);
     }
 
@@ -256,8 +282,17 @@ pub fn structured_text(results: &[OcrResult]) -> String {
         .filter(|it| it.x2 > it.x1 && it.text.chars().count() > 0)
         .map(|it| (it.x2 - it.x1) / it.text.chars().count() as f64)
         .collect();
-    let cw = if cws.is_empty() { 8.0 } else { median(&mut cws) }.max(4.0);
-    let mut hs: Vec<f64> = items.iter().filter(|it| it.y2 > it.y1).map(|it| it.y2 - it.y1).collect();
+    let cw = if cws.is_empty() {
+        8.0
+    } else {
+        median(&mut cws)
+    }
+    .max(4.0);
+    let mut hs: Vec<f64> = items
+        .iter()
+        .filter(|it| it.y2 > it.y1)
+        .map(|it| it.y2 - it.y1)
+        .collect();
     let mh = if hs.is_empty() { 12.0 } else { median(&mut hs) };
 
     // 2) vertical cut into bands via whitespace gaps in the x-projection
@@ -306,7 +341,9 @@ pub fn structured_text(results: &[OcrResult]) -> String {
         bitems.sort_by(|a, b| {
             let ca = (a.y1 + a.y2) / 2.0;
             let cb = (b.y1 + b.y2) / 2.0;
-            ca.partial_cmp(&cb).unwrap().then(a.x1.partial_cmp(&b.x1).unwrap())
+            ca.partial_cmp(&cb)
+                .unwrap()
+                .then(a.x1.partial_cmp(&b.x1).unwrap())
         });
         // cluster into rows
         let mut rows: Vec<Vec<&It>> = Vec::new();
@@ -315,7 +352,11 @@ pub fn structured_text(results: &[OcrResult]) -> String {
         for it in bitems {
             let yc = (it.y1 + it.y2) / 2.0;
             if cur_yc.is_nan() || (yc - cur_yc).abs() <= mh * 0.7 {
-                cur_yc = if cur_yc.is_nan() { yc } else { cur_yc * 0.5 + yc * 0.5 };
+                cur_yc = if cur_yc.is_nan() {
+                    yc
+                } else {
+                    cur_yc * 0.5 + yc * 0.5
+                };
                 cur_row.push(it);
             } else {
                 rows.push(std::mem::take(&mut cur_row));

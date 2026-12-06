@@ -6,20 +6,20 @@ logical tensor traffic, NOT DRAM traffic or hardware bandwidth utilization.
 Model variants exist only in memory; bundled model files are never modified.
 """
 import argparse
-from collections import defaultdict
 import copy
 import json
 import math
 import os
-from pathlib import Path
 import statistics
 import tempfile
 import time
+from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 import onnx
-from onnx import helper, TensorProto
 import onnxruntime as ort
+from onnx import TensorProto, helper
 
 
 def options(threads, profile=None):
@@ -88,9 +88,13 @@ def graph_stats(model, shape):
             flops['Conv'] += 2 * math.prod(shapes[node.output[0]]) * math.prod(shapes[node.input[1]][1:])
         if node.op_type == 'MatMul' and node.output[0] in shapes and node.input[0] in shapes:
             flops['MatMul'] += 2 * math.prod(shapes[node.output[0]]) * shapes[node.input[0]][-1]
-    return dict(weight_bytes=weights, conv_matmul_flops=dict(flops),
-                logical_edge_bytes_by_op=dict(traffic), unknown_traffic_nodes=dict(unresolved),
-                accounting='Original graph edges, including identities; not optimized physical traffic. FLOPs count only resolved Conv/MatMul.')
+    return {
+        'weight_bytes': weights,
+        'conv_matmul_flops': dict(flops),
+        'logical_edge_bytes_by_op': dict(traffic),
+        'unknown_traffic_nodes': dict(unresolved),
+        'accounting': 'Original graph edges, including identities; not optimized physical traffic. FLOPs count only resolved Conv/MatMul.',
+    }
 
 
 def run_case(size, stage, width, repeat, threads, variants, output_dir):
@@ -98,8 +102,14 @@ def run_case(size, stage, width, repeat, threads, variants, output_dir):
     model = onnx.load(path)
     shape = [1, 3, 48, width] if stage == 'rec' else [1, 3, 736, 1184]
     x = np.random.default_rng(7).uniform(-1, 1, shape).astype(np.float32)
-    base = dict(model=size, stage=stage, input_shape=shape, threads=threads, runtime=ort.__version__,
-                affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None)
+    base = {
+        'model': size,
+        'stage': stage,
+        'input_shape': shape,
+        'threads': threads,
+        'runtime': ort.__version__,
+        'affinity': sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None,
+    }
     print(json.dumps(dict(base, kind='graph', **graph_stats(model, shape))), flush=True)
     ref = None
     names = [name for name in variants if stage == 'rec' or 'compact' not in name]
@@ -124,8 +134,12 @@ def run_case(size, stage, width, repeat, threads, variants, output_dir):
         else:
             matches = bool(np.array_equal(output[0].argmax(axis=-1), ref.argmax(axis=-1)))
             delta = float(np.max(np.abs(output[0] - ref)))
-        sessions[name] = (session, [], dict(init_ms=init_ms, output_bytes=sum(y.nbytes for y in output),
-                                           argmax_matches=matches, max_abs_difference=delta))
+        sessions[name] = (session, [], {
+            'init_ms': init_ms,
+            'output_bytes': sum(y.nbytes for y in output),
+            'argmax_matches': matches,
+            'max_abs_difference': delta,
+        })
     for i in range(repeat):
         for name in names[::1 if i % 2 == 0 else -1]:
             session, samples, _ = sessions[name]

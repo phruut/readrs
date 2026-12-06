@@ -33,8 +33,8 @@
 use crate::cv;
 use crate::ocr::{
     crop_quad, ctc_decode, db_postprocess, det_resize_dims_with_min, plan_rec_batches,
-    quad_to_box4, rec_width, resize_to_tensor, sort_boxes, split_page_results, ImageRgb,
-    OcrResult, DET_MEAN, DET_STD, LIMIT_SIDE_LEN, MAX_SIDE_LIMIT, REC_H,
+    quad_to_box4, rec_width, resize_to_tensor, sort_boxes, split_page_results, ImageRgb, OcrResult,
+    DET_MEAN, DET_STD, LIMIT_SIDE_LEN, MAX_SIDE_LIMIT, REC_H,
 };
 use openvino::{
     CompiledModel, Core, DeviceType, ElementType, InferRequest, PartialShape, Shape, Tensor,
@@ -123,7 +123,9 @@ fn set_core_properties(core: &Core, device: &str, props: &[(&str, String)]) -> R
     if status == openvino_sys::ov_status_e::OK {
         Ok(())
     } else {
-        Err(format!("ov_core_set_properties on {device} failed: {status:?}"))
+        Err(format!(
+            "ov_core_set_properties on {device} failed: {status:?}"
+        ))
     }
 }
 
@@ -473,9 +475,8 @@ impl OvEngine {
         if shape_changed {
             let shape =
                 Shape::new(&[1, 3, rh as i64, rw as i64]).map_err(|e| ov_err("det shape", e))?;
-            self.det_tensor = Some(
-                Tensor::new(ElementType::F32, &shape).map_err(|e| ov_err("det tensor", e))?,
-            );
+            self.det_tensor =
+                Some(Tensor::new(ElementType::F32, &shape).map_err(|e| ov_err("det tensor", e))?);
             self.det_tw = rw;
             self.det_th = rh;
         }
@@ -520,9 +521,7 @@ impl OvEngine {
                 );
             }
             t1 = std::time::Instant::now();
-            let data = out
-                .get_data::<f32>()
-                .map_err(|e| ov_err("det read", e))?;
+            let data = out.get_data::<f32>().map_err(|e| ov_err("det read", e))?;
             if data.len() < ph.saturating_mul(pw) {
                 return Err(format!(
                     "detector output tensor has {} values, expected at least {}",
@@ -531,7 +530,7 @@ impl OvEngine {
                 ));
             }
             db_postprocess(
-                &data,
+                data,
                 pw,
                 ph,
                 img.w,
@@ -678,9 +677,7 @@ fn rec_single_run(
     // resized width mirrors the ORT runner (ceil ratio, clamped to the tensor
     // width); buckets cover the full range so `bucket >= w` always holds.
     let ratio = c.w as f64 / c.h as f64;
-    let resized_w = ((REC_H as f64 * ratio).ceil() as usize)
-        .min(bucket)
-        .max(1);
+    let resized_w = ((REC_H as f64 * ratio).ceil() as usize).min(bucket).max(1);
     let plane = REC_H * bucket;
     worker.input.resize(3 * plane, 0.0);
     let data = &mut worker.input;
@@ -695,10 +692,9 @@ fn rec_single_run(
     );
     let prep_s = tp.elapsed().as_secs_f64();
     let ti = std::time::Instant::now();
-    let shape = Shape::new(&[1, 3, REC_H as i64, bucket as i64])
-        .map_err(|e| ov_err("rec shape", e))?;
-    let mut tensor =
-        Tensor::new(ElementType::F32, &shape).map_err(|e| ov_err("rec tensor", e))?;
+    let shape =
+        Shape::new(&[1, 3, REC_H as i64, bucket as i64]).map_err(|e| ov_err("rec shape", e))?;
+    let mut tensor = Tensor::new(ElementType::F32, &shape).map_err(|e| ov_err("rec tensor", e))?;
     tensor
         .get_data_mut::<f32>()
         .map_err(|e| ov_err("rec fill", e))?
@@ -707,7 +703,9 @@ fn rec_single_run(
     req.set_input_tensor(&tensor)
         .map_err(|e| ov_err("rec set_input", e))?;
     req.infer().map_err(|e| ov_err("rec infer", e))?;
-    let out = req.get_output_tensor().map_err(|e| ov_err("rec output", e))?;
+    let out = req
+        .get_output_tensor()
+        .map_err(|e| ov_err("rec output", e))?;
     let dims = out.get_shape().map_err(|e| ov_err("rec out shape", e))?;
     let dims = dims.get_dimensions();
     if dims.len() < 3 {
@@ -720,7 +718,7 @@ fn rec_single_run(
     let infer_s = ti.elapsed().as_secs_f64();
     let tc = std::time::Instant::now();
     let data = out.get_data::<f32>().map_err(|e| ov_err("rec read", e))?;
-    let res = ctc_decode(chars, &data, t, cls)?;
+    let res = ctc_decode(chars, data, t, cls)?;
     if dbg {
         eprintln!(
             "[dbg]     rec crop w={w} bucket={bucket}: prep {prep_s:.3}s infer {infer_s:.3}s ctc {:.3}s",

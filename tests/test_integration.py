@@ -40,6 +40,11 @@ def _small():
         return f.read()
 
 
+def _fixture(name):
+    with open(os.path.join(HERE, "fixtures", name), "rb") as f:
+        return f.read()
+
+
 @requires_ort
 def test_bundled_runtime():
     # Verify the linked native runtime, not just the Rust crate/package version.
@@ -283,7 +288,7 @@ def test_concurrent_calls_are_safe():
 
 def test_short_labels_with_model_specific_padding():
     from collections import Counter
-    data = open(os.path.join(HERE, "fixtures", "labels.png"), "rb").read()
+    data = _fixture("labels.png")
     labels = "A B C X Y Z 1 2 3 4 5 6 7 8 9 0 RF RE OK ID Yes No SIM NAO CEP ZIP ABC 123 USD EUR R$ 42"
     for size, width in (("tiny", 64), ("small", 96)):
         eng = readrs.OcrEngine(model_size=size, threads=2)
@@ -298,7 +303,7 @@ def test_ocr_batch_text_score_keeps_pages_aligned():
     onto them (and strip them from the label page). A three-page batch also
     catches a page stealing from a non-adjacent page."""
     doc = _small()
-    labels = open(os.path.join(HERE, "fixtures", "labels.png"), "rb").read()
+    labels = _fixture("labels.png")
     eng = readrs.OcrEngine(model_size="tiny", threads=2, text_score=0.5)
 
     texts = lambda r: [b["text"] for b in r["bounds"].values()]
@@ -318,7 +323,7 @@ def test_ocr_batch_text_score_keeps_pages_aligned():
 
 @requires_ort
 def test_sparse_wide_jobs_match_batch_text_and_boxes():
-    data = open(os.path.join(HERE, "fixtures", "long-line.png"), "rb").read()
+    data = _fixture("long-line.png")
     signature = lambda r: [(b["topLeftCoord"], b["bottomRightCoord"], b["text"]) for b in r["bounds"].values()]
     for size in ("tiny", "small"):
         eng = readrs.OcrEngine(model_size=size, threads=4)

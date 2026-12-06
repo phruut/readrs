@@ -50,7 +50,6 @@ struct DeskewInv {
 }
 
 impl Transform {
-
     fn map_point(&self, x: f64, y: f64) -> (f64, f64) {
         let (mut px, mut py) = (x, y);
         // 1) undo deskew rotation (deskewed -> resized)
@@ -87,7 +86,12 @@ impl Transform {
             maxx = maxx.max(mx);
             maxy = maxy.max(my);
         }
-        [minx.round() as i32, miny.round() as i32, maxx.round() as i32, maxy.round() as i32]
+        [
+            minx.round() as i32,
+            miny.round() as i32,
+            maxx.round() as i32,
+            maxy.round() as i32,
+        ]
     }
 }
 
@@ -104,7 +108,11 @@ pub fn preprocess(img: ImageRgb, o: &PreOpts) -> (ImageRgb, Transform) {
     }
     let sx = orig_w as f64 / img.w as f64;
     let sy = orig_h as f64 / img.h as f64;
-    let mut transform = Transform { sx, sy, deskew: None };
+    let mut transform = Transform {
+        sx,
+        sy,
+        deskew: None,
+    };
 
     if !o.any_gray() {
         return (img, transform);
@@ -121,7 +129,12 @@ pub fn preprocess(img: ImageRgb, o: &PreOpts) -> (ImageRgb, Transform) {
         let t = std::time::Instant::now();
         gray = nlm_denoise(&gray, gw, gh);
         if dbg {
-            eprintln!("[dbg] denoise ({}x{}): {:.3}s", gw, gh, t.elapsed().as_secs_f64());
+            eprintln!(
+                "[dbg] denoise ({}x{}): {:.3}s",
+                gw,
+                gh,
+                t.elapsed().as_secs_f64()
+            );
         }
     }
     if o.deskew {
@@ -151,7 +164,12 @@ pub fn preprocess(img: ImageRgb, o: &PreOpts) -> (ImageRgb, Transform) {
         let t = std::time::Instant::now();
         gray = sauvola(&gray, gw, gh);
         if dbg {
-            eprintln!("[dbg] binarize ({}x{}): {:.3}s", gw, gh, t.elapsed().as_secs_f64());
+            eprintln!(
+                "[dbg] binarize ({}x{}): {:.3}s",
+                gw,
+                gh,
+                t.elapsed().as_secs_f64()
+            );
         }
     }
 
@@ -182,18 +200,22 @@ fn rgb_to_gray(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
         let r = rgb[i * 3] as f32;
         let gr = rgb[i * 3 + 1] as f32;
         let b = rgb[i * 3 + 2] as f32;
-        *px = (0.114 * b + 0.587 * gr + 0.299 * r).round().clamp(0.0, 255.0) as u8;
+        *px = (0.114 * b + 0.587 * gr + 0.299 * r)
+            .round()
+            .clamp(0.0, 255.0) as u8;
     });
     g
 }
 
 fn gray_to_rgb(gray: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; gray.len() * 3];
-    out.par_chunks_mut(3).zip(gray.par_iter()).for_each(|(px, &g)| {
-        px[0] = g;
-        px[1] = g;
-        px[2] = g;
-    });
+    out.par_chunks_mut(3)
+        .zip(gray.par_iter())
+        .for_each(|(px, &g)| {
+            px[0] = g;
+            px[1] = g;
+            px[2] = g;
+        });
     out
 }
 
@@ -221,68 +243,70 @@ fn sauvola(gray: &[u8], w: usize, h: usize) -> Vec<u8> {
     // parallel over strips — no global integral image, no sequential build.
     let strip_h = 128usize;
     let mut out = vec![0u8; w * h];
-    out.par_chunks_mut(strip_h * w).enumerate().for_each(|(si, ostrip)| {
-        let y0 = si * strip_h;
-        let rows = ostrip.len() / w;
-        let y1 = y0 + rows;
-        let band_y0 = y0.saturating_sub(RAD);
-        let band_y1 = (y1 + RAD).min(h);
-        let band_rows = band_y1 - band_y0;
-        // horizontal box sums of value and value^2 for the band
-        let mut hs = vec![0f64; band_rows * w];
-        let mut hq = vec![0f64; band_rows * w];
-        for br in 0..band_rows {
-            let g = &gray[(band_y0 + br) * w..(band_y0 + br + 1) * w];
-            let (hsr, hqr) = (&mut hs[br * w..br * w + w], &mut hq[br * w..br * w + w]);
-            let mut s = 0f64;
-            let mut q = 0f64;
-            for k in 0..=RAD.min(w - 1) {
-                let v = g[k] as f64;
-                s += v;
-                q += v * v;
-            }
-            hsr[0] = s;
-            hqr[0] = q;
-            for x in 1..w {
-                if x + RAD < w {
-                    let v = g[x + RAD] as f64;
+    out.par_chunks_mut(strip_h * w)
+        .enumerate()
+        .for_each(|(si, ostrip)| {
+            let y0 = si * strip_h;
+            let rows = ostrip.len() / w;
+            let y1 = y0 + rows;
+            let band_y0 = y0.saturating_sub(RAD);
+            let band_y1 = (y1 + RAD).min(h);
+            let band_rows = band_y1 - band_y0;
+            // horizontal box sums of value and value^2 for the band
+            let mut hs = vec![0f64; band_rows * w];
+            let mut hq = vec![0f64; band_rows * w];
+            for br in 0..band_rows {
+                let g = &gray[(band_y0 + br) * w..(band_y0 + br + 1) * w];
+                let (hsr, hqr) = (&mut hs[br * w..br * w + w], &mut hq[br * w..br * w + w]);
+                let mut s = 0f64;
+                let mut q = 0f64;
+                for &v in g.iter().take(RAD.min(w - 1) + 1) {
+                    let v = v as f64;
                     s += v;
                     q += v * v;
                 }
-                if x > RAD {
-                    let v = g[x - RAD - 1] as f64;
-                    s -= v;
-                    q -= v * v;
+                hsr[0] = s;
+                hqr[0] = q;
+                for x in 1..w {
+                    if x + RAD < w {
+                        let v = g[x + RAD] as f64;
+                        s += v;
+                        q += v * v;
+                    }
+                    if x > RAD {
+                        let v = g[x - RAD - 1] as f64;
+                        s -= v;
+                        q -= v * v;
+                    }
+                    hsr[x] = s;
+                    hqr[x] = q;
                 }
-                hsr[x] = s;
-                hqr[x] = q;
             }
-        }
-        // vertical sum over the cached band + Sauvola threshold
-        for oy in 0..rows {
-            let y = y0 + oy;
-            let v_lo = y.saturating_sub(RAD);
-            let v_hi = (y + RAD).min(h - 1);
-            let cv = count_v[y];
-            let orow = &mut ostrip[oy * w..oy * w + w];
-            let grow = &gray[y * w..y * w + w];
-            for x in 0..w {
-                let mut s = 0f64;
-                let mut q = 0f64;
-                for r in v_lo..=v_hi {
-                    let idx = (r - band_y0) * w + x;
-                    s += hs[idx];
-                    q += hq[idx];
+            // vertical sum over the cached band + Sauvola threshold
+            for oy in 0..rows {
+                let y = y0 + oy;
+                let v_lo = y.saturating_sub(RAD);
+                let v_hi = (y + RAD).min(h - 1);
+                let cv = count_v[y];
+                let orow = &mut ostrip[oy * w..oy * w + w];
+                let grow = &gray[y * w..y * w + w];
+                for x in 0..w {
+                    let mut s = 0f64;
+                    let mut q = 0f64;
+                    for r in v_lo..=v_hi {
+                        let idx = (r - band_y0) * w + x;
+                        s += hs[idx];
+                        q += hq[idx];
+                    }
+                    let area = count_h[x] * cv;
+                    let mean = s / area;
+                    let var = (q / area - mean * mean).max(0.0);
+                    let std = var.sqrt();
+                    let thresh = mean * (1.0 + K * (std / R - 1.0));
+                    orow[x] = if (grow[x] as f64) > thresh { 255 } else { 0 };
                 }
-                let area = count_h[x] * cv;
-                let mean = s / area;
-                let var = (q / area - mean * mean).max(0.0);
-                let std = var.sqrt();
-                let thresh = mean * (1.0 + K * (std / R - 1.0));
-                orow[x] = if (grow[x] as f64) > thresh { 255 } else { 0 };
             }
-        }
-    });
+        });
     out
 }
 
@@ -324,79 +348,85 @@ fn nlm_denoise(src: &[u8], w: usize, h: usize) -> Vec<u8> {
 
     let strip_h = 128usize; // keep a strip's working set hot in cache
     let mut out = vec![0u8; n];
-    out.par_chunks_mut(strip_h * w).enumerate().for_each(|(si, ostrip)| {
-        let y0 = si * strip_h;
-        let rows = ostrip.len() / w;
-        let y1 = y0 + rows;
-        // band of source rows needed for the template box of output rows [y0,y1)
-        let band_y0 = y0.saturating_sub(tr);
-        let band_y1 = (y1 + tr).min(h);
-        let band_rows = band_y1 - band_y0;
+    out.par_chunks_mut(strip_h * w)
+        .enumerate()
+        .for_each(|(si, ostrip)| {
+            let y0 = si * strip_h;
+            let rows = ostrip.len() / w;
+            let y1 = y0 + rows;
+            // band of source rows needed for the template box of output rows [y0,y1)
+            let band_y0 = y0.saturating_sub(tr);
+            let band_y1 = (y1 + tr).min(h);
+            let band_rows = band_y1 - band_y0;
 
-        let mut hband = vec![0f32; band_rows * w]; // horizontal box sums (per offset)
-        let mut accum = vec![0f32; rows * w];
-        let mut wsum = vec![0f32; rows * w];
+            let mut hband = vec![0f32; band_rows * w]; // horizontal box sums (per offset)
+            let mut accum = vec![0f32; rows * w];
+            let mut wsum = vec![0f32; rows * w];
 
-        for dy in -sr..=sr {
-            for dx in -sr..=sr {
-                // 1) horizontal box sum of the squared diff, over the band rows
-                for br in 0..band_rows {
-                    let r = band_y0 + br;
-                    let sr_row = (r as i64 + dy).clamp(0, h as i64 - 1) as usize;
-                    let base = r * w;
-                    let sbase = sr_row * w;
-                    let diff = |x: usize| -> f32 {
-                        let sx = (x as i64 + dx).clamp(0, w as i64 - 1) as usize;
-                        let d = srcf[base + x] - srcf[sbase + sx];
-                        d * d
-                    };
-                    let hb = br * w;
-                    let mut s = 0f32;
-                    for k in 0..=tr.min(w - 1) {
-                        s += diff(k);
+            for dy in -sr..=sr {
+                for dx in -sr..=sr {
+                    // 1) horizontal box sum of the squared diff, over the band rows
+                    for br in 0..band_rows {
+                        let r = band_y0 + br;
+                        let sr_row = (r as i64 + dy).clamp(0, h as i64 - 1) as usize;
+                        let base = r * w;
+                        let sbase = sr_row * w;
+                        let diff = |x: usize| -> f32 {
+                            let sx = (x as i64 + dx).clamp(0, w as i64 - 1) as usize;
+                            let d = srcf[base + x] - srcf[sbase + sx];
+                            d * d
+                        };
+                        let hb = br * w;
+                        let mut s = 0f32;
+                        for k in 0..=tr.min(w - 1) {
+                            s += diff(k);
+                        }
+                        hband[hb] = s;
+                        for x in 1..w {
+                            let add = x + tr;
+                            if add < w {
+                                s += diff(add);
+                            }
+                            if x > tr {
+                                s -= diff(x - tr - 1);
+                            }
+                            hband[hb + x] = s;
+                        }
                     }
-                    hband[hb] = s;
-                    for x in 1..w {
-                        let add = x + tr;
-                        if add < w {
-                            s += diff(add);
+                    // 2) vertical box sum (over the cached hband) + weighted accumulate
+                    for oy in 0..rows {
+                        let y = y0 + oy;
+                        let v_lo = y.saturating_sub(tr);
+                        let v_hi = (y + tr).min(h - 1);
+                        let cv = count_v[y];
+                        let sr_acc = (y as i64 + dy).clamp(0, h as i64 - 1) as usize;
+                        let arow = oy * w;
+                        let sbase_acc = sr_acc * w;
+                        for x in 0..w {
+                            let mut ps = 0f32;
+                            for r in v_lo..=v_hi {
+                                ps += hband[(r - band_y0) * w + x];
+                            }
+                            let norm = ps / (count_h[x] * cv);
+                            let idx = ((norm * lut_scale) as usize).min(NLM_LUT_N - 1);
+                            let weight = lut[idx];
+                            let sx = (x as i64 + dx).clamp(0, w as i64 - 1) as usize;
+                            accum[arow + x] += weight * srcf[sbase_acc + sx];
+                            wsum[arow + x] += weight;
                         }
-                        if x > tr {
-                            s -= diff(x - tr - 1);
-                        }
-                        hband[hb + x] = s;
-                    }
-                }
-                // 2) vertical box sum (over the cached hband) + weighted accumulate
-                for oy in 0..rows {
-                    let y = y0 + oy;
-                    let v_lo = y.saturating_sub(tr);
-                    let v_hi = (y + tr).min(h - 1);
-                    let cv = count_v[y];
-                    let sr_acc = (y as i64 + dy).clamp(0, h as i64 - 1) as usize;
-                    let arow = oy * w;
-                    let sbase_acc = sr_acc * w;
-                    for x in 0..w {
-                        let mut ps = 0f32;
-                        for r in v_lo..=v_hi {
-                            ps += hband[(r - band_y0) * w + x];
-                        }
-                        let norm = ps / (count_h[x] * cv);
-                        let idx = ((norm * lut_scale) as usize).min(NLM_LUT_N - 1);
-                        let weight = lut[idx];
-                        let sx = (x as i64 + dx).clamp(0, w as i64 - 1) as usize;
-                        accum[arow + x] += weight * srcf[sbase_acc + sx];
-                        wsum[arow + x] += weight;
                     }
                 }
             }
-        }
-        // write strip output
-        for i in 0..rows * w {
-            let v = if wsum[i] > 0.0 { accum[i] / wsum[i] } else { srcf[y0 * w + i] };
-            ostrip[i] = (v + 0.5).clamp(0.0, 255.0) as u8;
-        }
-    });
+            // write strip output
+            for i in 0..rows * w {
+                let v = if wsum[i] > 0.0 {
+                    accum[i] / wsum[i]
+                } else {
+                    srcf[y0 * w + i]
+                };
+                ostrip[i] = (v + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        });
     out
 }
 
@@ -458,15 +488,26 @@ fn skew_angle(gray: &[u8], w: usize, h: usize) -> Option<f32> {
         let b = (d + LIMIT).round().clamp(0.0, (nbins - 1) as f32) as usize;
         hist[b] += 1;
     }
-    let peak = hist.iter().enumerate().max_by_key(|(_, &c)| c).map(|(i, _)| i as f32 - LIMIT)?;
-    let near: Vec<f32> = devs.iter().cloned().filter(|d| (d - peak).abs() <= 1.5).collect();
+    let peak = hist
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, &c)| c)
+        .map(|(i, _)| i as f32 - LIMIT)?;
+    let near: Vec<f32> = devs
+        .iter()
+        .cloned()
+        .filter(|d| (d - peak).abs() <= 1.5)
+        .collect();
     let angle = if near.is_empty() {
         peak
     } else {
         near.iter().sum::<f32>() / near.len() as f32
     };
     if std::env::var("OCR_DEBUG").is_ok() {
-        eprintln!("[dbg] deskew detected angle = {angle:.2}° (from {} lines)", devs.len());
+        eprintln!(
+            "[dbg] deskew detected angle = {angle:.2}° (from {} lines)",
+            devs.len()
+        );
     }
     Some(angle)
 }
@@ -477,9 +518,9 @@ fn downscale_gray(src: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u
     let sy = h as f64 / nh as f64;
     out.par_chunks_mut(nw).enumerate().for_each(|(y, row)| {
         let oy = ((y as f64 + 0.5) * sy).min(h as f64 - 1.0) as usize;
-        for x in 0..nw {
+        for (x, px) in row.iter_mut().enumerate() {
             let ox = ((x as f64 + 0.5) * sx).min(w as f64 - 1.0) as usize;
-            row[x] = src[oy * w + ox];
+            *px = src[oy * w + ox];
         }
     });
     out
@@ -504,7 +545,7 @@ fn rotate_gray(gray: Vec<u8>, w: usize, h: usize, angle_deg: f32) -> (Vec<u8>, u
     let mut out = vec![255u8; nw * nh];
     out.par_chunks_mut(nw).enumerate().for_each(|(oy, row)| {
         let dy = oy as f32 - ncy;
-        for ox in 0..nw {
+        for (ox, px) in row.iter_mut().enumerate() {
             let dx = ox as f32 - ncx;
             // inverse rotation (by -theta) to sample source
             let srcx = c * dx + s * dy + cx;
@@ -525,7 +566,7 @@ fn rotate_gray(gray: Vec<u8>, w: usize, h: usize, angle_deg: f32) -> (Vec<u8>, u
             let p11 = gray[y1 * w + x1] as f32;
             let top = p00 * (1.0 - ax) + p01 * ax;
             let bot = p10 * (1.0 - ax) + p11 * ax;
-            row[ox] = (top * (1.0 - ay) + bot * ay).round().clamp(0.0, 255.0) as u8;
+            *px = (top * (1.0 - ay) + bot * ay).round().clamp(0.0, 255.0) as u8;
         }
     });
     (out, nw, nh)

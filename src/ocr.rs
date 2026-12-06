@@ -193,7 +193,7 @@ impl Engine {
         let rec = build_workers(pool, per)?;
         // Sparse wide jobs use a small intra-op pool; dense jobs use the normal
         // crop pool. These pools are never active at the same time.
-        let wide_threads = threads.min(4).max(1);
+        let wide_threads = threads.clamp(1, 4);
         let wide_rec = build_workers(
             if wide_threads > per {
                 (threads / wide_threads).clamp(1, 4)
@@ -668,24 +668,22 @@ pub(crate) fn ctc_decode(
         // two-pass argmax: a lane-wise max reduction (vectorizes; the naive
         // index-tracking loop does not), then locate the first max
         let mut lanes = [f32::NEG_INFINITY; 8];
-        let mut chunks = row.chunks_exact(8);
-        for ch in &mut chunks {
+        let (chunks, remainder) = row.as_chunks::<8>();
+        for ch in chunks {
             for (l, &v) in lanes.iter_mut().zip(ch) {
                 *l = l.max(v);
             }
         }
         let mut bestv = lanes.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-        for &v in chunks.remainder() {
+        for &v in remainder {
             bestv = bestv.max(v);
         }
         let best = row.iter().position(|&v| v >= bestv).unwrap_or(0);
         // remove duplicates + blank
-        if best != last {
-            if best != 0 {
-                s.push_str(&chars[best]);
-                sum += bestv as f64;
-                cnt += 1;
-            }
+        if best != last && best != 0 {
+            s.push_str(&chars[best]);
+            sum += bestv as f64;
+            cnt += 1;
         }
         last = best;
     }
@@ -752,7 +750,12 @@ fn det_resize_dims(w: usize, h: usize, max_side: i64) -> (usize, usize) {
     det_resize_dims_with_min(w, h, max_side, LIMIT_SIDE_LEN)
 }
 
-pub(crate) fn det_resize_dims_with_min(w: usize, h: usize, max_side: i64, min_side: i64) -> (usize, usize) {
+pub(crate) fn det_resize_dims_with_min(
+    w: usize,
+    h: usize,
+    max_side: i64,
+    min_side: i64,
+) -> (usize, usize) {
     let (h, w) = (h as i64, w as i64);
     // A zero minimum disables the minimum-side upscale.
 
@@ -1028,11 +1031,7 @@ pub(crate) fn db_postprocess(
 /// Replicates SortQuadBoxes: top-to-bottom, left-to-right. `total_cmp` is a
 /// total order, so a stray NaN coordinate can never panic the sort.
 pub(crate) fn sort_boxes(mut boxes: Vec<[cv::Pt; 4]>) -> Vec<[cv::Pt; 4]> {
-    boxes.sort_by(|a, b| {
-        a[0].1
-            .total_cmp(&b[0].1)
-            .then(a[0].0.total_cmp(&b[0].0))
-    });
+    boxes.sort_by(|a, b| a[0].1.total_cmp(&b[0].1).then(a[0].0.total_cmp(&b[0].0)));
     let n = boxes.len();
     for i in 0..n.saturating_sub(1) {
         let mut j = i as i64;

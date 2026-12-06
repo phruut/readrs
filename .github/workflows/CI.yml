@@ -1,6 +1,6 @@
 name: CI
 
-# Branch pushes are a cheap smoke gate: only `tests` and `version-check` run.
+# Branch pushes are a cheap smoke gate: `tests`, `lint` and `version-check` run.
 # The full wheel matrix is gated on PRs, manual dispatch, and tag pushes (see
 # the `if` on the platform jobs). Path filters are not evaluated for tag
 # pushes, so releases always build everything; docs-only pushes run nothing.
@@ -83,6 +83,24 @@ jobs:
               fi
               ;;
           esac
+
+  lint:
+    name: Format and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --release --locked -- -D warnings
+      - run: python -m pip install "ruff==0.16.3"
+      - run: ruff check tests benchmarks python
 
   linux:
     if: github.event_name != 'push' || github.ref_type == 'tag'
@@ -234,6 +252,33 @@ jobs:
         with:
           name: wheels-ov-linux-x86_64
           path: dist
+
+  lint-ov:
+    name: Clippy (OpenVINO)
+    if: github.event_name != 'push' || github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: python -m pip install "openvino==${{ env.OV_VERSION }}" libclang
+      - name: Clippy
+        shell: bash
+        run: |
+          OV_LIB_DIR=$(python -c "import sysconfig, os; print(os.path.join(sysconfig.get_paths()['purelib'], 'openvino', 'libs'))")
+          LIBCLANG_PATH=$(python -c "import sysconfig, os; print(os.path.join(sysconfig.get_paths()['purelib'], 'clang', 'native'))")
+          # openvino-sys links the exact sonames; the pip wheel ships versioned files.
+          ln -sf "$(ls "$OV_LIB_DIR"/libopenvino.so.* | head -n 1)" "$OV_LIB_DIR/libopenvino.so"
+          ln -sf "$(ls "$OV_LIB_DIR"/libopenvino_c.so.* | head -n 1)" "$OV_LIB_DIR/libopenvino_c.so"
+          export OV_LIB_DIR LIBCLANG_PATH
+          export LD_LIBRARY_PATH="$OV_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo clippy --release --locked --no-default-features --features openvino-backend -- -D warnings
 
   windows:
     if: github.event_name != 'push' || github.ref_type == 'tag'
@@ -596,7 +641,7 @@ jobs:
     name: Attach wheels to release
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [version-check, tests, linux, windows, macos, sdist, download-check, linux-ov, windows-ov, macos-ov, ov-download-check]
+    needs: [version-check, lint, lint-ov, tests, linux, windows, macos, sdist, download-check, linux-ov, windows-ov, macos-ov, ov-download-check]
     permissions:
       contents: write
     steps:

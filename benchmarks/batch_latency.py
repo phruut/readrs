@@ -36,10 +36,18 @@ def main():
                     (sequential if mode == "single" else batched).append((time.perf_counter() - start) * 1000)
                     results[mode] = list(map(signature, out))
                 equal &= results["single"] == results["batch"]
-            print(json.dumps(dict(model=size, case=case, images=args.images,
-                config=e.config, sequential_ms=sequential, batch_ms=batched,
-                sequential_median_ms=statistics.median(sequential), batch_median_ms=statistics.median(batched),
-                speedup=statistics.median(sequential)/statistics.median(batched), text_boxes_match=equal)), flush=True)
+            print(json.dumps({
+                "model": size,
+                "case": case,
+                "images": args.images,
+                "config": e.config,
+                "sequential_ms": sequential,
+                "batch_ms": batched,
+                "sequential_median_ms": statistics.median(sequential),
+                "batch_median_ms": statistics.median(batched),
+                "speedup": statistics.median(sequential) / statistics.median(batched),
+                "text_boxes_match": equal,
+            }), flush=True)
         del e
 
 
