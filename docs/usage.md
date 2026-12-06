@@ -29,6 +29,22 @@ arrays; encoded bytes are always decoded as RGB. `prepare(...,
 return_array=True)` returns a `(H, W, 3)` array instead of PNG bytes, so its
 output can go straight back into `ocr` with no codec round-trip.
 
+## Phone photos and orientation
+
+Phone cameras often store pixels sideways and add an EXIF orientation tag that
+viewers apply. `ocr`, `ocr_batch`, `ocr_base64`, `det`, `rec`, and `prepare`
+apply that tag by default, so a portrait photo is read upright and the returned
+boxes refer to the upright image.
+
+Pass `auto_orient=False` to read the stored pixel orientation instead. Use this
+when your own pipeline already rotated the pixels. Numpy arrays carry no
+orientation tag, so the flag does nothing for them.
+
+```python
+upright = engine.ocr(phone_jpeg)                    # default: apply the tag
+stored = engine.ocr(phone_jpeg, auto_orient=False)  # raw stored pixels
+```
+
 ## Multiple images
 
 `ocr_batch` takes a list of encoded image bytes or numpy arrays (see
@@ -57,12 +73,13 @@ results = readrs.ocr_batch(images, batch_size=4, resize=True)
 ```
 
 `ocr_batch(images, *, batch_size=4, resize=False, denoise=False, deskew=False,
-binarize=False)` processes bounded windows of **images**. It decodes and
-preprocesses in parallel and schedules recognition crops across pages. Each
-page keeps its own detector resolution and coordinate transform. `batch_size`
-controls the number of decoded pages resident in a window; it is independent
-of `rec_batch`. Input bytes are borrowed when possible. An empty list returns
-`[]`; invalid images raise an error with their zero-based input index.
+binarize=False, auto_orient=True)` processes bounded windows of **images**. It
+decodes and preprocesses in parallel and schedules recognition crops across
+pages. Each page keeps its own detector resolution and coordinate transform.
+`batch_size` controls the number of decoded pages resident in a window; it is
+independent of `rec_batch`. Input bytes are borrowed when possible. An empty
+list returns `[]`; invalid images raise an error with their zero-based input
+index.
 
 Batching helps fill recognition workers on sparse pages and can improve
 throughput. It is not guaranteed to accelerate dense pages, and the caller
@@ -102,11 +119,12 @@ so they line up with your input.
 `prepare` runs the same preprocessing in one pass and returns the prepared
 image as **PNG bytes**: an 8-bit grayscale PNG when every pixel has equal
 channels (denoise/deskew/binarize always produce gray; `resize` alone keeps
-the input's own colors), RGB otherwise. With every option `False`, encoded
-bytes are returned unchanged, or decoded to the `(H, W, 3)` array when
-`return_array=True`; a numpy array is returned as the layout-converted
-`(H, W, 3)` array regardless of `return_array` (see
-[api.md](api.md#module-functions)).
+the input's own colors), RGB otherwise. With every option `False`, encoded bytes
+without an orientation tag are returned unchanged, or decoded to the
+`(H, W, 3)` array when `return_array=True`; tagged bytes are rotated upright by
+default (pass `auto_orient=False` to keep the stored pixels). A numpy array is
+returned as the layout-converted `(H, W, 3)` array regardless of
+`return_array` (see [api.md](api.md#module-functions)).
 
 ```python
 prepared = engine.prepare(image_bytes, resize=True, denoise=True, deskew=True, binarize=False)

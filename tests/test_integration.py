@@ -6,6 +6,7 @@ Self-contained — uses the bundled fixture image under tests/fixtures/.
 or directly:
     python tests/test_integration.py
 """
+import base64
 import functools
 import http.server
 import io
@@ -146,6 +147,38 @@ def test_prepare_returns_image_bytes():
     r = eng.ocr(pb)
     norm = "".join(c for c in r["text"].upper() if c.isalnum())
     assert "INFRAESTRUTURA" in norm
+
+
+def test_auto_orient_applies_exif_and_can_be_disabled():
+    """EXIF orientation is applied by default; auto_orient=False reads stored pixels."""
+    upright = Image.open(FIXTURE).convert("RGB")
+    stored = upright.rotate(90, expand=True)  # needs a 90-degree clockwise turn to display
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buf = io.BytesIO()
+    stored.save(buf, format="JPEG", quality=95, exif=exif)
+    data = buf.getvalue()
+
+    eng = readrs.OcrEngine()
+
+    def norm(result):
+        return "".join(ch for ch in result["text"].upper() if ch.isalnum())
+
+    auto = eng.ocr(data)
+    raw = eng.ocr(data, auto_orient=False)
+    assert "INFRAESTRUTURA" in norm(auto)
+    assert "INFRAESTRUTURA" not in norm(raw)
+
+    # prepare follows the same switch and keeps the byte pass-through when off
+    assert Image.open(io.BytesIO(eng.prepare(data))).size == upright.size
+    assert Image.open(io.BytesIO(eng.prepare(data, auto_orient=False))).size == stored.size
+    assert eng.prepare(data, auto_orient=False) == data
+
+    # batch, base64 and det share the option
+    assert "INFRAESTRUTURA" in norm(eng.ocr_batch([data])[0])
+    assert "INFRAESTRUTURA" in norm(eng.ocr_base64(base64.b64encode(data).decode()))
+    boxes = eng.det(data)
+    assert max(b["bottomRightCoord"][1] for b in boxes) <= upright.size[1] + 1
 
 
 def test_latency_smoke():

@@ -7,22 +7,22 @@ recipes live in [usage.md](usage.md).
 
 | | |
 |---|---|
-| `readrs.ocr(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb") -> dict` | OCR encoded image bytes or a uint8 numpy array (shared default engine). |
-| `readrs.ocr_batch(images, *, batch_size=4, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb") -> list[dict]` | OCR multiple encoded images/arrays; results preserve input order. |
-| `readrs.ocr_base64(image_base64, resize=False, denoise=False, deskew=False, binarize=False) -> dict` | OCR a base64 image string. |
-| `readrs.prepare(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", return_array=False) -> bytes` | Preprocess only; PNG bytes by default, `(H, W, 3)` numpy array with `return_array=True`. Array input with no preprocessing option enabled is returned as the layout-converted `(H, W, 3)` array regardless of `return_array`. |
+| `readrs.ocr(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", auto_orient=True) -> dict` | OCR encoded image bytes or a uint8 numpy array (shared default engine). |
+| `readrs.ocr_batch(images, *, batch_size=4, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", auto_orient=True) -> list[dict]` | OCR multiple encoded images/arrays; results preserve input order. |
+| `readrs.ocr_base64(image_base64, resize=False, denoise=False, deskew=False, binarize=False, auto_orient=True) -> dict` | OCR a base64 image string. |
+| `readrs.prepare(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", return_array=False, auto_orient=True) -> bytes` | Preprocess only; PNG bytes by default, `(H, W, 3)` numpy array with `return_array=True`. Encoded bytes without an orientation tag pass through unchanged when no option is set; array input is returned as the layout-converted `(H, W, 3)` array regardless of `return_array`. |
 
 ## OcrEngine
 
 | | |
 |---|---|
 | `OcrEngine(...)` | Construct a reusable engine (see below for every argument). |
-| `OcrEngine.ocr(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb") -> dict` | OCR encoded image bytes or a uint8 numpy array. |
-| `OcrEngine.ocr_batch(images, *, batch_size=4, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb") -> list[dict]` | OCR multiple encoded images/arrays; results preserve input order. |
-| `OcrEngine.rec(crops, colorspace="rgb") -> list[{"text": str, "confidence": float}]` | Recognize pre-cropped line images (bytes or arrays), skipping detection; input order preserved. Every read is returned: `text_score` filtering applies only to `ocr`/`ocr_batch`. |
-| `OcrEngine.det(image, colorspace="rgb") -> list[{"topLeftCoord": (x1, y1), "bottomRightCoord": (x2, y2)}]` | Detect text boxes without recognizing; only detection runs per call, but the engine still loads both model sets at construction. |
-| `OcrEngine.ocr_base64(image_base64, resize=False, denoise=False, deskew=False, binarize=False) -> dict` | OCR a base64 image string. |
-| `OcrEngine.prepare(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", return_array=False) -> bytes` | Preprocess only; PNG bytes by default, `(H, W, 3)` numpy array with `return_array=True`. Array input with no preprocessing option enabled is returned as the layout-converted `(H, W, 3)` array regardless of `return_array`. |
+| `OcrEngine.ocr(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", auto_orient=True) -> dict` | OCR encoded image bytes or a uint8 numpy array. |
+| `OcrEngine.ocr_batch(images, *, batch_size=4, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", auto_orient=True) -> list[dict]` | OCR multiple encoded images/arrays; results preserve input order. |
+| `OcrEngine.rec(crops, colorspace="rgb", auto_orient=True) -> list[{"text": str, "confidence": float}]` | Recognize pre-cropped line images (bytes or arrays), skipping detection; input order preserved. Every read is returned: `text_score` filtering applies only to `ocr`/`ocr_batch`. |
+| `OcrEngine.det(image, colorspace="rgb", auto_orient=True) -> list[{"topLeftCoord": (x1, y1), "bottomRightCoord": (x2, y2)}]` | Detect text boxes without recognizing; only detection runs per call, but the engine still loads both model sets at construction. |
+| `OcrEngine.ocr_base64(image_base64, resize=False, denoise=False, deskew=False, binarize=False, auto_orient=True) -> dict` | OCR a base64 image string. |
+| `OcrEngine.prepare(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", return_array=False, auto_orient=True) -> bytes` | Preprocess only; PNG bytes by default, `(H, W, 3)` numpy array with `return_array=True`. Encoded bytes without an orientation tag pass through unchanged when no option is set; array input is returned as the layout-converted `(H, W, 3)` array regardless of `return_array`. |
 | `OcrEngine.config` | Read-only dict of resolved settings (see Diagnostics). |
 
 ## Inputs
@@ -35,6 +35,12 @@ recipes live in [usage.md](usage.md).
 `resize`/`denoise`/`deskew`/`binarize` are the optional preprocessing flags;
 details and the execution order are in
 [usage.md](usage.md#optional-preprocessing).
+
+`auto_orient=True` (the default) applies the orientation tag in encoded bytes
+(EXIF in JPEG/TIFF, plus WebP metadata) before OCR, so phone photos are read
+upright. Returned boxes then refer to the upright image. Pass
+`auto_orient=False` to read the stored pixel orientation. Numpy arrays carry no
+orientation tag and are unaffected.
 
 ## Result
 

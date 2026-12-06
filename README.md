@@ -65,6 +65,9 @@ result = engine.ocr(image_bytes)
 results = engine.ocr_batch([page1, page2], batch_size=4)
 ```
 
+Phone photos are oriented from their EXIF tag by default. Pass
+`auto_orient=False` to OCR the stored pixels instead.
+
 ## Result
 
 ```python

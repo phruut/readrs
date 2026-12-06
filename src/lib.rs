@@ -556,8 +556,23 @@ fn fetch_cached_with_hint(
 /// wants BGR planes (cv2.imread order), but rather than swapping every pixel
 /// here, the channel index is flipped where the NCHW tensors are filled — so a
 /// JPEG/PNG that decodes straight to RGB8 needs no extra pass at all.
-fn decode_rgb(bytes: &[u8]) -> Result<ImageRgb, String> {
-    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+///
+/// With `auto_orient`, apply the container's orientation tag (EXIF, WebP, TIFF)
+/// so phone photos are read upright. Bounds then refer to the oriented image.
+fn decode_rgb(bytes: &[u8], auto_orient: bool) -> Result<ImageRgb, String> {
+    use image::ImageDecoder as _;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let img = if auto_orient {
+        let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+        let orientation = decoder.orientation().map_err(|e| e.to_string())?;
+        let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+        img.apply_orientation(orientation);
+        img
+    } else {
+        reader.decode().map_err(|e| e.to_string())?
+    };
     let rgb = img.into_rgb8(); // move (no copy) when already RGB8
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     Ok(ImageRgb {
@@ -565,6 +580,20 @@ fn decode_rgb(bytes: &[u8]) -> Result<ImageRgb, String> {
         h,
         data: rgb.into_raw(),
     })
+}
+
+/// True when encoded bytes carry no orientation transform. Reads container
+/// metadata only, so `prepare` can keep its byte pass-through for ordinary
+/// images.
+fn encoded_orientation_is_identity(bytes: &[u8]) -> Result<bool, String> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_decoder()
+        .map_err(|e| e.to_string())?;
+    Ok(decoder.orientation().map_err(|e| e.to_string())?
+        == image::metadata::Orientation::NoTransforms)
 }
 
 /// Channel order of a 3-channel array input.
@@ -586,8 +615,9 @@ fn parse_colorspace(s: &str) -> Result<ColorSpace, String> {
 
 /// One OCR input, already separated (under the GIL) into encoded bytes or raw
 /// pixels. Bytes still decode in parallel without the GIL; pixels skip decode.
+/// The bool is `auto_orient` and only affects encoded bytes.
 enum RawInput {
-    Encoded(PyBackedBytes),
+    Encoded(PyBackedBytes, bool),
     Pixels(ImageRgb),
 }
 
@@ -609,12 +639,16 @@ fn numpy_available(py: Python<'_>) -> bool {
 
 /// Split a `bytes | numpy.ndarray` argument. The ndarray branch is checked
 /// first so buffer-like arrays never fall through to the bytes path.
-fn extract_input(obj: &Bound<'_, PyAny>, colorspace: ColorSpace) -> Result<RawInput, String> {
+fn extract_input(
+    obj: &Bound<'_, PyAny>,
+    colorspace: ColorSpace,
+    auto_orient: bool,
+) -> Result<RawInput, String> {
     if numpy_available(obj.py()) && obj.downcast::<PyUntypedArray>().is_ok() {
         return image_from_numpy(obj, colorspace).map(RawInput::Pixels);
     }
     match obj.extract::<PyBackedBytes>() {
-        Ok(bytes) => Ok(RawInput::Encoded(bytes)),
+        Ok(bytes) => Ok(RawInput::Encoded(bytes, auto_orient)),
         Err(_) => Err(
             "expected image bytes (jpeg/png/webp/bmp/tiff/gif) or a uint8 numpy array \
              with shape (H, W, 3), (H, W), or (H, W, 4)"
@@ -708,7 +742,7 @@ fn image_from_numpy(obj: &Bound<'_, PyAny>, colorspace: ColorSpace) -> Result<Im
 /// Own the pixels behind a RawInput (decoding bytes when needed).
 fn raw_to_image(raw: &RawInput) -> Result<ImageRgb, String> {
     match raw {
-        RawInput::Encoded(bytes) => decode_rgb(bytes),
+        RawInput::Encoded(bytes, auto_orient) => decode_rgb(bytes, *auto_orient),
         RawInput::Pixels(img) => Ok(ImageRgb {
             w: img.w,
             h: img.h,
@@ -769,12 +803,23 @@ enum Prepared {
     Pixels(ImageRgb),
 }
 
-/// Run the (enabled) preprocessing steps. With no option enabled, bytes pass
-/// through unchanged and arrays only convert layouts (no resampling).
-fn prepare_raw(raw: &RawInput, opts: preprocess::PreOpts, return_array: bool) -> Result<Prepared, String> {
+/// Run the (enabled) preprocessing steps. With no option enabled, bytes without
+/// an orientation tag pass through unchanged and arrays only convert layouts
+/// (no resampling).
+fn prepare_raw(
+    raw: &RawInput,
+    opts: preprocess::PreOpts,
+    return_array: bool,
+) -> Result<Prepared, String> {
     if !opts.any() {
         return match raw {
-            RawInput::Encoded(bytes) if !return_array => Ok(Prepared::Bytes(bytes.to_vec())),
+            RawInput::Encoded(bytes, auto_orient) if !return_array => {
+                if !*auto_orient || encoded_orientation_is_identity(bytes)? {
+                    Ok(Prepared::Bytes(bytes.to_vec()))
+                } else {
+                    raw_to_image(raw).and_then(encode_png).map(Prepared::Bytes)
+                }
+            }
             raw => raw_to_image(raw).map(Prepared::Pixels),
         };
     }
@@ -1452,7 +1497,8 @@ impl OcrEngine {
     /// OCR several images (encoded bytes or uint8 numpy arrays), preserving
     /// order. A bounded window shares recognition workers across pages;
     /// detection retains each page's shape.
-    #[pyo3(signature = (images, *, batch_size=4, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb"))]
+    #[pyo3(signature = (images, *, batch_size=4, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb", auto_orient=true))]
+    #[allow(clippy::too_many_arguments)]
     fn ocr_batch<'py>(
         &self,
         py: Python<'py>,
@@ -1463,6 +1509,7 @@ impl OcrEngine {
         deskew: bool,
         binarize: bool,
         colorspace: &str,
+        auto_orient: bool,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         if batch_size == 0 {
             return Err(PyValueError::new_err("batch_size must be positive"));
@@ -1478,7 +1525,8 @@ impl OcrEngine {
             .iter()
             .enumerate()
             .map(|(i, obj)| {
-                extract_input(obj, cs).map_err(|e| PyValueError::new_err(format!("image {i}: {e}")))
+                extract_input(obj, cs, auto_orient)
+                    .map_err(|e| PyValueError::new_err(format!("image {i}: {e}")))
             })
             .collect::<PyResult<_>>()?;
         let raw = py
@@ -1491,19 +1539,21 @@ impl OcrEngine {
     /// `[{"text", "confidence"}]` in input order. Every read is returned:
     /// `text_score` filtering (including whitespace-only drops) applies only
     /// to `ocr`/`ocr_batch`.
-    #[pyo3(signature = (crops, colorspace="rgb"))]
+    #[pyo3(signature = (crops, colorspace="rgb", auto_orient=true))]
     fn rec<'py>(
         &self,
         py: Python<'py>,
         crops: Vec<Bound<'py, PyAny>>,
         colorspace: &str,
+        auto_orient: bool,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
         let raws: Vec<RawInput> = crops
             .iter()
             .enumerate()
             .map(|(i, obj)| {
-                extract_input(obj, cs).map_err(|e| PyValueError::new_err(format!("crop {i}: {e}")))
+                extract_input(obj, cs, auto_orient)
+                    .map_err(|e| PyValueError::new_err(format!("crop {i}: {e}")))
             })
             .collect::<PyResult<_>>()?;
         let out = py
@@ -1523,15 +1573,16 @@ impl OcrEngine {
     /// engine still resolves both detection and recognition weights at
     /// construction.
     /// Mix model sizes in one engine with det_model_size/rec_model_size.
-    #[pyo3(signature = (image, colorspace="rgb"))]
+    #[pyo3(signature = (image, colorspace="rgb", auto_orient=true))]
     fn det<'py>(
         &self,
         py: Python<'py>,
         image: &Bound<'py, PyAny>,
         colorspace: &str,
+        auto_orient: bool,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
-        let raw = extract_input(image, cs).map_err(PyValueError::new_err)?;
+        let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
         let boxes = py
             .allow_threads(|| run_det(&self.inner, &raw))
             .map_err(PyRuntimeError::new_err)?;
@@ -1584,9 +1635,13 @@ impl OcrEngine {
     /// Optional preprocessing (applied in this order): ``resize`` (down to
     /// ≤2100×3000), ``denoise`` (fast NLM), ``deskew``, ``binarize`` (Sauvola).
     /// ``colorspace`` (`"rgb"`/`"bgr"`) applies to 3-channel (and 4-channel)
-    /// arrays; encoded bytes are always decoded as RGB.
+    /// arrays; encoded bytes are always decoded as RGB. ``auto_orient`` (default
+    /// True) applies EXIF/WebP/TIFF orientation tags to encoded bytes before
+    /// OCR, so phone photos are read upright; bounds then refer to the upright
+    /// image. Pass ``False`` to read the stored pixel orientation.
     /// Returns ``{"text": str, "structured_text": str, "bounds": {idx: {...}}}``.
-    #[pyo3(signature = (image, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb"))]
+    #[pyo3(signature = (image, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb", auto_orient=true))]
+    #[allow(clippy::too_many_arguments)]
     fn ocr<'py>(
         &self,
         py: Python<'py>,
@@ -1596,6 +1651,7 @@ impl OcrEngine {
         deskew: bool,
         binarize: bool,
         colorspace: &str,
+        auto_orient: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
         let opts = preprocess::PreOpts {
@@ -1604,7 +1660,7 @@ impl OcrEngine {
             deskew,
             binarize,
         };
-        let raw = extract_input(image, cs).map_err(PyValueError::new_err)?;
+        let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
         let out = py
             .allow_threads(|| run_ocr(&self.inner, &raw, opts))
             .map_err(PyRuntimeError::new_err)?;
@@ -1613,7 +1669,8 @@ impl OcrEngine {
 
     /// Run OCR on a base64-encoded image string (same payload as the original
     /// paddle-ocr-api ``image_base64`` field). See ``ocr`` for the options.
-    #[pyo3(signature = (image_base64, resize=false, denoise=false, deskew=false, binarize=false))]
+    #[pyo3(signature = (image_base64, resize=false, denoise=false, deskew=false, binarize=false, auto_orient=true))]
+    #[allow(clippy::too_many_arguments)]
     fn ocr_base64<'py>(
         &self,
         py: Python<'py>,
@@ -1622,6 +1679,7 @@ impl OcrEngine {
         denoise: bool,
         deskew: bool,
         binarize: bool,
+        auto_orient: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let bytes = py
             .allow_threads(|| {
@@ -1639,6 +1697,7 @@ impl OcrEngine {
             backing
                 .extract::<PyBackedBytes>()
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+            auto_orient,
         );
         let out = py
             .allow_threads(|| run_ocr(&self.inner, &raw, opts))
@@ -1650,10 +1709,13 @@ impl OcrEngine {
     /// in one pass (this does not run OCR). By default returns the prepared
     /// image as PNG bytes; with ``return_array=True`` returns a uint8
     /// ``(H, W, 3)`` numpy array instead (no PNG round-trip before ``ocr``).
-    /// If every option is ``False``, bytes pass through unchanged while array
-    /// input is returned as a layout-converted ``(H, W, 3)`` array regardless
-    /// of ``return_array``.
-    #[pyo3(signature = (image, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb", return_array=false))]
+    /// If every option is ``False``, bytes without an orientation tag pass
+    /// through unchanged while array input is returned as a layout-converted
+    /// ``(H, W, 3)`` array regardless of ``return_array``. ``auto_orient``
+    /// (default True) rotates tagged bytes upright, re-encoding them as PNG
+    /// when no other option is set; pass ``False`` to keep the stored pixels.
+    #[pyo3(signature = (image, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb", return_array=false, auto_orient=true))]
+    #[allow(clippy::too_many_arguments)]
     fn prepare<'py>(
         &self,
         py: Python<'py>,
@@ -1664,6 +1726,7 @@ impl OcrEngine {
         binarize: bool,
         colorspace: &str,
         return_array: bool,
+        auto_orient: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
         let opts = preprocess::PreOpts {
@@ -1672,7 +1735,7 @@ impl OcrEngine {
             deskew,
             binarize,
         };
-        let raw = extract_input(image, cs).map_err(PyValueError::new_err)?;
+        let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
         let out = py
             .allow_threads(|| {
                 let workers = self
@@ -1714,7 +1777,8 @@ fn default_engine() -> PyResult<&'static Mutex<BackendEngine>> {
 /// OCR multiple images with the shared default engine. Each image may be
 /// encoded bytes or a uint8 numpy array (see ``OcrEngine.ocr``).
 #[pyfunction]
-#[pyo3(name = "ocr_batch", signature = (images, *, batch_size=4, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb"))]
+#[pyo3(name = "ocr_batch", signature = (images, *, batch_size=4, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb", auto_orient=true))]
+#[allow(clippy::too_many_arguments)]
 fn py_ocr_batch<'py>(
     py: Python<'py>,
     images: Vec<Bound<'py, PyAny>>,
@@ -1724,6 +1788,7 @@ fn py_ocr_batch<'py>(
     deskew: bool,
     binarize: bool,
     colorspace: &str,
+    auto_orient: bool,
 ) -> PyResult<Vec<Bound<'py, PyDict>>> {
     if batch_size == 0 {
         return Err(PyValueError::new_err("batch_size must be positive"));
@@ -1742,7 +1807,8 @@ fn py_ocr_batch<'py>(
         .iter()
         .enumerate()
         .map(|(i, obj)| {
-            extract_input(obj, cs).map_err(|e| PyValueError::new_err(format!("image {i}: {e}")))
+            extract_input(obj, cs, auto_orient)
+                .map_err(|e| PyValueError::new_err(format!("image {i}: {e}")))
         })
         .collect::<PyResult<_>>()?;
     let engine = py.allow_threads(default_engine)?;
@@ -1754,7 +1820,8 @@ fn py_ocr_batch<'py>(
 
 /// OCR encoded image bytes or a uint8 numpy array using a shared default engine.
 #[pyfunction]
-#[pyo3(name = "ocr", signature = (image, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb"))]
+#[pyo3(name = "ocr", signature = (image, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb", auto_orient=true))]
+#[allow(clippy::too_many_arguments)]
 fn py_ocr<'py>(
     py: Python<'py>,
     image: &Bound<'py, PyAny>,
@@ -1763,6 +1830,7 @@ fn py_ocr<'py>(
     deskew: bool,
     binarize: bool,
     colorspace: &str,
+    auto_orient: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
     let opts = preprocess::PreOpts {
@@ -1771,7 +1839,7 @@ fn py_ocr<'py>(
         deskew,
         binarize,
     };
-    let raw = extract_input(image, cs).map_err(PyValueError::new_err)?;
+    let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
     let engine = py.allow_threads(default_engine)?;
     let out = py
         .allow_threads(|| run_ocr(engine, &raw, opts))
@@ -1781,7 +1849,7 @@ fn py_ocr<'py>(
 
 /// OCR a base64-encoded image using a shared default engine.
 #[pyfunction]
-#[pyo3(name = "ocr_base64", signature = (image_base64, resize=false, denoise=false, deskew=false, binarize=false))]
+#[pyo3(name = "ocr_base64", signature = (image_base64, resize=false, denoise=false, deskew=false, binarize=false, auto_orient=true))]
 fn py_ocr_base64<'py>(
     py: Python<'py>,
     image_base64: &str,
@@ -1789,6 +1857,7 @@ fn py_ocr_base64<'py>(
     denoise: bool,
     deskew: bool,
     binarize: bool,
+    auto_orient: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let bytes = py
         .allow_threads(|| base64::engine::general_purpose::STANDARD.decode(image_base64.as_bytes()))
@@ -1805,6 +1874,7 @@ fn py_ocr_base64<'py>(
         backing
             .extract::<PyBackedBytes>()
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+        auto_orient,
     );
     let out = py
         .allow_threads(|| run_ocr(engine, &raw, opts))
@@ -1814,10 +1884,13 @@ fn py_ocr_base64<'py>(
 
 /// Apply the enabled preprocessing steps (no OCR). Returns PNG bytes by
 /// default, or a uint8 ``(H, W, 3)`` numpy array with ``return_array=True``.
-/// Returns the input unchanged when no option is set, except that array input
-/// is always returned as a layout-converted ``(H, W, 3)`` array.
+/// Returns the input unchanged when no option is set and bytes carry no
+/// orientation tag, except that array input is always returned as a
+/// layout-converted ``(H, W, 3)`` array. ``auto_orient`` (default True) rotates
+/// tagged bytes upright.
 #[pyfunction]
-#[pyo3(name = "prepare", signature = (image, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb", return_array=false))]
+#[pyo3(name = "prepare", signature = (image, resize=false, denoise=false, deskew=false, binarize=false, colorspace="rgb", return_array=false, auto_orient=true))]
+#[allow(clippy::too_many_arguments)]
 fn py_prepare<'py>(
     py: Python<'py>,
     image: &Bound<'py, PyAny>,
@@ -1827,6 +1900,7 @@ fn py_prepare<'py>(
     binarize: bool,
     colorspace: &str,
     return_array: bool,
+    auto_orient: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
     let opts = preprocess::PreOpts {
@@ -1835,7 +1909,7 @@ fn py_prepare<'py>(
         deskew,
         binarize,
     };
-    let raw = extract_input(image, cs).map_err(PyValueError::new_err)?;
+    let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
     let out = py
         .allow_threads(|| prepare_raw(&raw, opts, return_array))
         .map_err(PyRuntimeError::new_err)?;
