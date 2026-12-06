@@ -1416,7 +1416,9 @@ impl OcrEngine {
     ///     det_thresh: prob-map threshold (default 0.2).
     ///     det_box_thresh: box-score threshold (default 0.40 tiny, 0.45 small/medium).
     ///     det_unclip_ratio: unclip expansion ratio (default 1.4).
-    ///     det_max_candidates: max det boxes kept (default 3000).
+    ///     det_max_candidates: max detection components examined before box
+    ///         scoring (default 3000). The scan stops at the cap, so this is a
+    ///         work bound, not a top-N by score.
     ///     text_score: drop reads below this conf (default 0.0 keep-all).
     ///     det_use_dilation: 2x2 mask dilate before components (default False).
     ///     backend: inference runtime; defaults to the wheel's compiled

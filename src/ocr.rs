@@ -985,6 +985,8 @@ pub(crate) fn db_postprocess(
     if det_use_dilation {
         fg = dilate_2x2(&fg, pw, ph);
     }
+    // The cap bounds the component scan before box scores exist; it is a work
+    // limit, not a top-N selection. Components after the cap are never scored.
     let components = component_extrema(&mut fg, pw, ph, det_max_candidates);
 
     let width_scale = src_w as f64 / pw as f64;

@@ -97,7 +97,7 @@ OcrEngine(
 | `det_thresh` | `0.2` | Detection probability-map threshold, `0.0`-`1.0`. |
 | `det_box_thresh` | 0.40 tiny, 0.45 small/medium | Minimum box score for a detected box, `0.0`-`1.0`. |
 | `det_unclip_ratio` | `1.4` | Box expansion ratio (`unclip`), `0.0`-`5.0`. |
-| `det_max_candidates` | `3000` | Maximum detection boxes kept before scoring, `1`-`10000`. |
+| `det_max_candidates` | `3000` | Maximum detection components examined before box scoring, `1`-`10000`. The scan stops at the cap; this is a work bound, not a top-N by score. Raise it on very noisy pages if later high-score boxes matter. |
 | `text_score` | `0.0` (keep all) | Drop reads whose confidence is below this, `0.0`-`1.0`. Applies to `ocr`/`ocr_batch` only; when set above zero, whitespace-only reads are dropped as well. `rec` never filters. |
 | `det_use_dilation` | `False` | 2x2 OR-dilate the detection mask before connected components. Merges components with small gaps between them. |
 | `backend` | wheel's runtime | `"ort"` (default wheel) or `"ov"` (OpenVINO wheel). Passing a backend the wheel wasn't built with raises a clear error. `"ov"` reads IR weights: explicit `model_dir` beats `OV_IR_DIR`, which beats `READRS_MODEL_DIR`; always uses singleton `rec_batch`. |
@@ -131,7 +131,7 @@ default applies.
 | `OCR_DET_THRESH` | probability-map threshold (`det_thresh`) |
 | `OCR_DET_BOX_THRESH` | box score threshold (`det_box_thresh`) |
 | `OCR_DET_UNCLIP_RATIO` | unclip ratio (`det_unclip_ratio`) |
-| `OCR_DET_MAX_CANDIDATES` | candidate box cap (`det_max_candidates`) |
+| `OCR_DET_MAX_CANDIDATES` | components examined cap (`det_max_candidates`) |
 | `OCR_TEXT_SCORE` | confidence floor (`text_score`) |
 | `OCR_DET_USE_DILATION` | 2x2 mask dilation (`det_use_dilation`) |
 | `OCR_MEMPAT` | memory allocation pattern probe (ORT builds) |
