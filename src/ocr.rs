@@ -117,11 +117,11 @@ impl Engine {
         rec_pool: usize,
         det_max_side: i64,
     ) -> ort::Result<Self> {
-        let approximate_gelu = crate::env_bool("OCR_APPROX_GELU").unwrap_or(false);
-        let mempat = crate::env_bool("OCR_MEMPAT").unwrap_or(false);
-        let prepack = crate::env_bool("OCR_PREPACK").unwrap_or(true);
-        let rec_spin = crate::env_bool("OCR_REC_SPIN").unwrap_or(true);
-        let det_spin = crate::env_bool("OCR_DET_SPIN").unwrap_or(true);
+        let approximate_gelu = crate::engine::env_bool("OCR_APPROX_GELU").unwrap_or(false);
+        let mempat = crate::engine::env_bool("OCR_MEMPAT").unwrap_or(false);
+        let prepack = crate::engine::env_bool("OCR_PREPACK").unwrap_or(true);
+        let rec_spin = crate::engine::env_bool("OCR_REC_SPIN").unwrap_or(true);
+        let det_spin = crate::engine::env_bool("OCR_DET_SPIN").unwrap_or(true);
         let build = |bytes: &[u8],
                      t: usize,
                      spin: bool,
@@ -154,7 +154,7 @@ impl Engine {
         let workers = Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(
-                    crate::env_usize("RAYON_NUM_THREADS")
+                    crate::engine::env_usize("RAYON_NUM_THREADS")
                         .unwrap_or(threads)
                         .min(threads)
                         .max(1),
@@ -218,7 +218,7 @@ impl Engine {
             // provisional; `new_engine` always overwrites it via
             // `set_input_limits` with the resolved, validated value
             rec_min_width: 320,
-            rec_budget: crate::env_usize("REC_BUDGET").unwrap_or(REC_BATCH_BUDGET),
+            rec_budget: crate::engine::env_usize("REC_BUDGET").unwrap_or(REC_BATCH_BUDGET),
             det_min_side: std::env::var("OCR_DET_MIN_SIDE")
                 .ok()
                 .and_then(|v| v.parse().ok())

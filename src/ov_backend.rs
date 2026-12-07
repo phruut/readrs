@@ -244,7 +244,7 @@ impl OvEngine {
         let workers = Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(
-                    crate::env_usize("RAYON_NUM_THREADS")
+                    crate::engine::env_usize("RAYON_NUM_THREADS")
                         .unwrap_or(threads)
                         .min(threads)
                         .max(1),
