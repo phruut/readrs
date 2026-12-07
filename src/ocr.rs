@@ -10,10 +10,7 @@ use ort::session::Session;
 #[cfg(feature = "ort-backend")]
 use ort::value::TensorRef;
 #[cfg(feature = "ort-backend")]
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 
 // ---- detection params (from PP-OCRv6 *_det inference.yml) ----
 pub const DET_THRESH: f32 = 0.2;
@@ -309,15 +306,11 @@ impl Engine {
     pub fn run_many(&mut self, images: &[ImageRgb]) -> ort::Result<Vec<Vec<OcrResult>>> {
         let workers = Arc::clone(&self.workers);
         workers.install(|| {
-            let mut crops = Vec::new();
-            let mut boxes = Vec::new();
-            let mut counts = Vec::with_capacity(images.len());
-            for img in images {
-                let (cs, bs) = self.detect_crops(img)?;
-                counts.push(cs.len());
-                crops.extend(cs);
-                boxes.extend(bs);
-            }
+            let pages = images
+                .iter()
+                .map(|img| self.detect_crops(img))
+                .collect::<ort::Result<Vec<_>>>()?;
+            let (crops, boxes, counts) = stack_pages(pages);
             let recognized = self.recognize(&crops, &boxes)?;
             Ok(split_page_results(recognized, &counts))
         })
@@ -342,63 +335,28 @@ impl Engine {
         let dbg = std::env::var("OCR_DEBUG").is_ok();
         let t0 = std::time::Instant::now();
         // ---------- detection ----------
-        use rayon::prelude::*;
-        let (rw, rh) = det_resize_dims_with_min(img.w, img.h, self.det_max_side, self.det_min_side);
-        let tpn = std::time::Instant::now();
-        self.det_input.resize(3 * rw * rh, 0.0);
-        let input = &mut self.det_input;
-        let alpha = [
-            1.0 / (255.0 * DET_STD[0]),
-            1.0 / (255.0 * DET_STD[1]),
-            1.0 / (255.0 * DET_STD[2]),
-        ];
-        let beta = [
-            -DET_MEAN[0] / DET_STD[0],
-            -DET_MEAN[1] / DET_STD[1],
-            -DET_MEAN[2] / DET_STD[2],
-        ];
-        resize_to_tensor(
+        let (rw, rh) = prepare_det_input(
             img,
-            rw,
-            rh,
-            rw,
-            input,
-            |v, c| v as f32 * alpha[c] + beta[c],
-            true,
+            self.det_max_side,
+            self.det_min_side,
+            &mut self.det_input,
         );
-        if dbg {
-            eprintln!(
-                "[dbg]   det resize+normalize: {:.3}s",
-                tpn.elapsed().as_secs_f64()
-            );
-        }
         let tinf = std::time::Instant::now();
-        let tensor = TensorRef::from_array_view(([1usize, 3, rh, rw], input.as_slice()))?;
-        let box_thresh = self.box_thresh;
-        let det_thresh = self.det_thresh;
-        let det_unclip_ratio = self.det_unclip_ratio;
-        let det_max_candidates = self.det_max_candidates;
-        let det_use_dilation = self.det_use_dilation;
+        let tensor = TensorRef::from_array_view(([1usize, 3, rh, rw], self.det_input.as_slice()))?;
+        let params = DetParams {
+            box_thresh: self.box_thresh,
+            det_thresh: self.det_thresh,
+            det_unclip_ratio: self.det_unclip_ratio,
+            det_max_candidates: self.det_max_candidates,
+            det_use_dilation: self.det_use_dilation,
+        };
         // post-process directly on the borrowed output tensor (the prob map is
         // several MB; no need to copy it out)
-        let t1;
         let boxes = {
             let outputs = self.det.run(ort::inputs!["x" => tensor])?;
             let (shape, pred) = outputs["fetch_name_0"].try_extract_tensor::<f32>()?;
-            if shape.len() < 4 {
-                return Err(ort::Error::new(format!(
-                    "detector output has {} dims, expected 4",
-                    shape.len()
-                )));
-            }
+            check_det_dims(shape.len()).map_err(ort::Error::new)?;
             let (ph, pw) = (shape[2] as usize, shape[3] as usize);
-            if pred.len() < ph.saturating_mul(pw) {
-                return Err(ort::Error::new(format!(
-                    "detector output tensor has {} values, expected at least {}",
-                    pred.len(),
-                    ph.saturating_mul(pw)
-                )));
-            }
             if dbg {
                 eprintln!(
                     "[dbg]   det ORT infer: {:.3}s",
@@ -411,53 +369,9 @@ impl Engine {
                     t0.elapsed().as_secs_f64()
                 );
             }
-            t1 = std::time::Instant::now();
-            db_postprocess(
-                pred,
-                pw,
-                ph,
-                img.w,
-                img.h,
-                box_thresh,
-                det_thresh,
-                det_unclip_ratio,
-                det_max_candidates,
-                det_use_dilation,
-            )
+            postprocess_det(img, pred, pw, ph, params).map_err(ort::Error::new)?
         };
-        let boxes = sort_boxes(boxes);
-        if dbg {
-            eprintln!(
-                "[dbg] db_postprocess ({} boxes): {:.3}s",
-                boxes.len(),
-                t1.elapsed().as_secs_f64()
-            );
-        }
-        let t2 = std::time::Instant::now();
-
-        // ---------- crops (parallel; independent per box) ----------
-        let cropped: Vec<Option<(ImageRgb, [cv::Pt; 4])>> = boxes
-            .par_iter()
-            .map(|b| {
-                crop_quad(img, b)
-                    .filter(|c| c.w > 0 && c.h > 0)
-                    .map(|c| (c, *b))
-            })
-            .collect();
-        let mut crops: Vec<ImageRgb> = Vec::with_capacity(boxes.len());
-        let mut kept_boxes: Vec<[cv::Pt; 4]> = Vec::with_capacity(boxes.len());
-        for item in cropped.into_iter().flatten() {
-            crops.push(item.0);
-            kept_boxes.push(item.1);
-        }
-        if dbg {
-            eprintln!(
-                "[dbg] crops ({}): {:.3}s",
-                crops.len(),
-                t2.elapsed().as_secs_f64()
-            );
-        }
-        Ok((crops, kept_boxes))
+        Ok(crop_boxes(img, &boxes))
     }
 
     fn recognize(
@@ -466,30 +380,10 @@ impl Engine {
         kept_boxes: &[[cv::Pt; 4]],
     ) -> ort::Result<Vec<Option<OcrResult>>> {
         let texts = self.recognize_texts(crops)?;
-        // drop low-conf reads when text_score > 0, else keep all; `None` keeps
-        // every entry aligned with its crop so pages can be split off later
-        let thresh = self.text_score;
-        Ok(texts
-            .into_iter()
-            .zip(kept_boxes)
-            .map(|((t, sc), q)| {
-                if sc < thresh {
-                    return None;
-                }
-                if thresh > 0.0 && t.trim().is_empty() {
-                    return None;
-                }
-                Some(OcrResult {
-                    text: t,
-                    score: sc,
-                    box4: quad_to_box4(q),
-                })
-            })
-            .collect())
+        Ok(filter_results(texts, kept_boxes, self.text_score))
     }
 
     fn recognize_texts(&mut self, crops: &[ImageRgb]) -> ort::Result<Vec<(String, f32)>> {
-        use rayon::prelude::*;
         if crops.is_empty() {
             return Ok(Vec::new());
         }
@@ -508,7 +402,6 @@ impl Engine {
         jobs.sort_by_key(|&i| {
             std::cmp::Reverse(batches[i].len() * rec_widths[*batches[i].last().unwrap()])
         });
-        let next = AtomicUsize::new(0);
         let chars = &self.chars;
         let wide_threshold = if chars.len() <= 6906 { 2048 } else { 1024 };
         let use_wide = jobs.len() <= self.wide_rec.len()
@@ -520,31 +413,9 @@ impl Engine {
         } else {
             &mut self.rec
         };
-        let partial: ort::Result<Vec<_>> = workers
-            .par_iter_mut()
-            .take(jobs.len())
-            .map(|worker| {
-                let mut local = Vec::new();
-                loop {
-                    let job = next.fetch_add(1, Ordering::Relaxed);
-                    if job >= jobs.len() {
-                        break;
-                    }
-                    let bi = jobs[job];
-                    let decoded = rec_batch_run(worker, crops, &batches[bi], chars, min_width)?;
-                    local.push((bi, decoded));
-                }
-                Ok(local)
-            })
-            .collect();
-        let mut texts = vec![(String::new(), 0.0); crops.len()];
-        for shard in partial? {
-            for (bi, decoded) in shard {
-                for (&idx, result) in batches[bi].iter().zip(decoded) {
-                    texts[idx] = result;
-                }
-            }
-        }
+        let texts = run_rec_jobs(crops.len(), workers, &batches, &jobs, |worker, bi| {
+            rec_batch_run(worker, crops, &batches[bi], chars, min_width)
+        })?;
 
         if dbg {
             eprintln!(
@@ -1110,6 +981,227 @@ pub(crate) fn crop_quad(img: &ImageRgb, quad: &[cv::Pt; 4]) -> Option<ImageRgb> 
         (crop, cw, ch)
     };
     Some(ImageRgb { w, h, data })
+}
+
+// ---- shared pipeline shell (ORT and OpenVINO) ----
+// Detection post-process, crop extraction, the recognition filter and the page
+// split are backend-independent. Each backend supplies only its tensor calls
+// and session construction; everything after inference lives here once.
+
+/// Detection knobs for one `detect_crops` pass.
+#[derive(Clone, Copy)]
+pub(crate) struct DetParams {
+    pub box_thresh: f32,
+    pub det_thresh: f32,
+    pub det_unclip_ratio: f64,
+    pub det_max_candidates: usize,
+    pub det_use_dilation: bool,
+}
+
+/// Resize and normalize `img` into the detector input buffer.
+/// Returns the resized width and height.
+pub(crate) fn prepare_det_input(
+    img: &ImageRgb,
+    det_max_side: i64,
+    det_min_side: i64,
+    input: &mut Vec<f32>,
+) -> (usize, usize) {
+    let dbg = std::env::var("OCR_DEBUG").is_ok();
+    let t = std::time::Instant::now();
+    let (rw, rh) = det_resize_dims_with_min(img.w, img.h, det_max_side, det_min_side);
+    input.resize(3 * rw * rh, 0.0);
+    let alpha = [
+        1.0 / (255.0 * DET_STD[0]),
+        1.0 / (255.0 * DET_STD[1]),
+        1.0 / (255.0 * DET_STD[2]),
+    ];
+    let beta = [
+        -DET_MEAN[0] / DET_STD[0],
+        -DET_MEAN[1] / DET_STD[1],
+        -DET_MEAN[2] / DET_STD[2],
+    ];
+    resize_to_tensor(
+        img,
+        rw,
+        rh,
+        rw,
+        input,
+        |v, c| v as f32 * alpha[c] + beta[c],
+        true,
+    );
+    if dbg {
+        eprintln!(
+            "[dbg]   det resize+normalize: {:.3}s",
+            t.elapsed().as_secs_f64()
+        );
+    }
+    (rw, rh)
+}
+
+pub(crate) fn check_det_dims(dims: usize) -> Result<(), String> {
+    if dims < 4 {
+        return Err(format!("detector output has {dims} dims, expected 4"));
+    }
+    Ok(())
+}
+
+/// Validate the detector output, run DB post-process and sort the boxes.
+pub(crate) fn postprocess_det(
+    img: &ImageRgb,
+    pred: &[f32],
+    pw: usize,
+    ph: usize,
+    params: DetParams,
+) -> Result<Vec<[cv::Pt; 4]>, String> {
+    let t = std::time::Instant::now();
+    if pred.len() < ph.saturating_mul(pw) {
+        return Err(format!(
+            "detector output tensor has {} values, expected at least {}",
+            pred.len(),
+            ph.saturating_mul(pw)
+        ));
+    }
+    let boxes = db_postprocess(
+        pred,
+        pw,
+        ph,
+        img.w,
+        img.h,
+        params.box_thresh,
+        params.det_thresh,
+        params.det_unclip_ratio,
+        params.det_max_candidates,
+        params.det_use_dilation,
+    );
+    let boxes = sort_boxes(boxes);
+    if std::env::var("OCR_DEBUG").is_ok() {
+        eprintln!(
+            "[dbg] db_postprocess ({} boxes): {:.3}s",
+            boxes.len(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    Ok(boxes)
+}
+
+/// Crop every box in parallel and drop empty crops, keeping boxes aligned.
+pub(crate) fn crop_boxes(
+    img: &ImageRgb,
+    boxes: &[[cv::Pt; 4]],
+) -> (Vec<ImageRgb>, Vec<[cv::Pt; 4]>) {
+    use rayon::prelude::*;
+    let dbg = std::env::var("OCR_DEBUG").is_ok();
+    let t = std::time::Instant::now();
+    let cropped: Vec<Option<(ImageRgb, [cv::Pt; 4])>> = boxes
+        .par_iter()
+        .map(|b| {
+            crop_quad(img, b)
+                .filter(|c| c.w > 0 && c.h > 0)
+                .map(|c| (c, *b))
+        })
+        .collect();
+    let mut crops = Vec::with_capacity(boxes.len());
+    let mut kept = Vec::with_capacity(boxes.len());
+    for item in cropped.into_iter().flatten() {
+        crops.push(item.0);
+        kept.push(item.1);
+    }
+    if dbg {
+        eprintln!(
+            "[dbg] crops ({}): {:.3}s",
+            crops.len(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    (crops, kept)
+}
+
+/// Drop low-confidence reads when `text_score > 0`, else keep all. `None`
+/// keeps every entry aligned with its crop so pages can be split later.
+pub(crate) fn filter_results(
+    texts: Vec<(String, f32)>,
+    kept_boxes: &[[cv::Pt; 4]],
+    text_score: f32,
+) -> Vec<Option<OcrResult>> {
+    texts
+        .into_iter()
+        .zip(kept_boxes)
+        .map(|((t, sc), q)| {
+            if sc < text_score {
+                return None;
+            }
+            if text_score > 0.0 && t.trim().is_empty() {
+                return None;
+            }
+            Some(OcrResult {
+                text: t,
+                score: sc,
+                box4: quad_to_box4(q),
+            })
+        })
+        .collect()
+}
+
+/// Concatenate per-page crops and boxes, keeping each page's crop count so the
+/// shared recognition run can be split back into page order.
+pub(crate) fn stack_pages(
+    pages: Vec<(Vec<ImageRgb>, Vec<[cv::Pt; 4]>)>,
+) -> (Vec<ImageRgb>, Vec<[cv::Pt; 4]>, Vec<usize>) {
+    let total: usize = pages.iter().map(|(crops, _)| crops.len()).sum();
+    let mut counts = Vec::with_capacity(pages.len());
+    let mut crops = Vec::with_capacity(total);
+    let mut boxes = Vec::with_capacity(total);
+    for (cs, bs) in pages {
+        counts.push(cs.len());
+        crops.extend(cs);
+        boxes.extend(bs);
+    }
+    (crops, boxes, counts)
+}
+
+/// Run recognition batches on a worker pool and reassemble results by crop
+/// index. Workers claim the next job, so wide jobs are started first and no
+/// worker sits idle behind a slow batch. Backends supply only `run`.
+pub(crate) fn run_rec_jobs<W, E, F>(
+    crops_len: usize,
+    workers: &mut [W],
+    batches: &[Vec<usize>],
+    jobs: &[usize],
+    run: F,
+) -> Result<Vec<(String, f32)>, E>
+where
+    W: Send,
+    E: Send,
+    F: Fn(&mut W, usize) -> Result<Vec<(String, f32)>, E> + Sync,
+{
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let partial: Result<Vec<_>, E> = workers
+        .par_iter_mut()
+        .take(jobs.len())
+        .map(|worker| {
+            let mut local = Vec::new();
+            loop {
+                let job = next.fetch_add(1, Ordering::Relaxed);
+                if job >= jobs.len() {
+                    break;
+                }
+                let bi = jobs[job];
+                local.push((bi, run(worker, bi)?));
+            }
+            Ok(local)
+        })
+        .collect();
+    let mut texts = vec![(String::new(), 0.0); crops_len];
+    for shard in partial? {
+        for (bi, decoded) in shard {
+            for (&idx, result) in batches[bi].iter().zip(decoded) {
+                texts[idx] = result;
+            }
+        }
+    }
+    Ok(texts)
 }
 
 #[cfg(test)]

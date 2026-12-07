@@ -32,17 +32,14 @@
 
 use crate::cv;
 use crate::ocr::{
-    crop_quad, ctc_decode, db_postprocess, det_resize_dims_with_min, plan_rec_batches,
-    quad_to_box4, rec_width, resize_to_tensor, sort_boxes, split_page_results, ImageRgb, OcrResult,
-    DET_MEAN, DET_STD, LIMIT_SIDE_LEN, MAX_SIDE_LIMIT, REC_H,
+    check_det_dims, crop_boxes, ctc_decode, filter_results, plan_rec_batches, postprocess_det,
+    prepare_det_input, quad_to_box4, rec_width, resize_to_tensor, run_rec_jobs, split_page_results,
+    stack_pages, DetParams, ImageRgb, OcrResult, LIMIT_SIDE_LEN, MAX_SIDE_LIMIT, REC_H,
 };
 use openvino::{
     CompiledModel, Core, DeviceType, ElementType, InferRequest, PartialShape, Shape, Tensor,
 };
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 
 /// Static rec width buckets. They cover the full `rec_width` range (floor 64
 /// .. `REC_MAX_W` 3200), but the smallest bucket is 320: short crops pad to
@@ -404,15 +401,9 @@ impl OvEngine {
     pub fn run_many(&mut self, images: &[ImageRgb]) -> Result<Vec<Vec<OcrResult>>, String> {
         let workers = Arc::clone(&self.workers);
         workers.install(|| {
-            let mut crops = Vec::new();
-            let mut boxes = Vec::new();
-            let mut counts = Vec::with_capacity(images.len());
-            for img in images {
-                let (cs, bs) = self.detect_crops(img)?;
-                counts.push(cs.len());
-                crops.extend(cs);
-                boxes.extend(bs);
-            }
+            let pages: Result<Vec<_>, String> =
+                images.iter().map(|img| self.detect_crops(img)).collect();
+            let (crops, boxes, counts) = stack_pages(pages?);
             let recognized = self.recognize(&crops, &boxes)?;
             Ok(split_page_results(recognized, &counts))
         })
@@ -439,36 +430,12 @@ impl OvEngine {
     ) -> Result<(Vec<ImageRgb>, Vec<[cv::Pt; 4]>), String> {
         let dbg = std::env::var("OCR_DEBUG").is_ok();
         let t0 = std::time::Instant::now();
-        use rayon::prelude::*;
-        let (rw, rh) = det_resize_dims_with_min(img.w, img.h, self.det_max_side, self.det_min_side);
-        let tpn = std::time::Instant::now();
-        self.det_input.resize(3 * rw * rh, 0.0);
-        let input = &mut self.det_input;
-        let alpha = [
-            1.0 / (255.0 * DET_STD[0]),
-            1.0 / (255.0 * DET_STD[1]),
-            1.0 / (255.0 * DET_STD[2]),
-        ];
-        let beta = [
-            -DET_MEAN[0] / DET_STD[0],
-            -DET_MEAN[1] / DET_STD[1],
-            -DET_MEAN[2] / DET_STD[2],
-        ];
-        resize_to_tensor(
+        let (rw, rh) = prepare_det_input(
             img,
-            rw,
-            rh,
-            rw,
-            input,
-            |v, c| v as f32 * alpha[c] + beta[c],
-            true,
+            self.det_max_side,
+            self.det_min_side,
+            &mut self.det_input,
         );
-        if dbg {
-            eprintln!(
-                "[dbg]   det resize+normalize: {:.3}s",
-                tpn.elapsed().as_secs_f64()
-            );
-        }
         let tinf = std::time::Instant::now();
         // (Re)create the tensor only when the shape changes; fill it in place.
         let shape_changed = self.det_tensor.is_none() || self.det_tw != rw || self.det_th != rh;
@@ -484,95 +451,40 @@ impl OvEngine {
         tensor
             .get_data_mut::<f32>()
             .map_err(|e| ov_err("det fill", e))?
-            .copy_from_slice(input);
-        let box_thresh = self.box_thresh;
-        let det_thresh = self.det_thresh;
-        let det_unclip_ratio = self.det_unclip_ratio;
-        let det_max_candidates = self.det_max_candidates;
-        let det_use_dilation = self.det_use_dilation;
-        let t1;
-        let boxes = {
-            self.det_request
-                .set_input_tensor(tensor)
-                .map_err(|e| ov_err("det set_input", e))?;
-            self.det_request
-                .infer()
-                .map_err(|e| ov_err("det infer", e))?;
-            let out = self
-                .det_request
-                .get_output_tensor()
-                .map_err(|e| ov_err("det output", e))?;
-            let dims = out.get_shape().map_err(|e| ov_err("det out shape", e))?;
-            let dims = dims.get_dimensions();
-            if dims.len() < 4 {
-                return Err(format!(
-                    "detector output has {} dims, expected 4",
-                    dims.len()
-                ));
-            }
-            let (ph, pw) = (dims[2] as usize, dims[3] as usize);
-            if dbg {
-                eprintln!("[dbg]   det OV infer: {:.3}s", tinf.elapsed().as_secs_f64());
-                eprintln!(
-                    "[dbg] det total ({}x{}): {:.3}s",
-                    rw,
-                    rh,
-                    t0.elapsed().as_secs_f64()
-                );
-            }
-            t1 = std::time::Instant::now();
-            let data = out.get_data::<f32>().map_err(|e| ov_err("det read", e))?;
-            if data.len() < ph.saturating_mul(pw) {
-                return Err(format!(
-                    "detector output tensor has {} values, expected at least {}",
-                    data.len(),
-                    ph.saturating_mul(pw)
-                ));
-            }
-            db_postprocess(
-                data,
-                pw,
-                ph,
-                img.w,
-                img.h,
-                box_thresh,
-                det_thresh,
-                det_unclip_ratio,
-                det_max_candidates,
-                det_use_dilation,
-            )
+            .copy_from_slice(&self.det_input);
+        let params = DetParams {
+            box_thresh: self.box_thresh,
+            det_thresh: self.det_thresh,
+            det_unclip_ratio: self.det_unclip_ratio,
+            det_max_candidates: self.det_max_candidates,
+            det_use_dilation: self.det_use_dilation,
         };
-        let boxes = sort_boxes(boxes);
+        self.det_request
+            .set_input_tensor(tensor)
+            .map_err(|e| ov_err("det set_input", e))?;
+        self.det_request
+            .infer()
+            .map_err(|e| ov_err("det infer", e))?;
+        let out = self
+            .det_request
+            .get_output_tensor()
+            .map_err(|e| ov_err("det output", e))?;
+        let dims = out.get_shape().map_err(|e| ov_err("det out shape", e))?;
+        let dims = dims.get_dimensions();
+        check_det_dims(dims.len())?;
+        let (ph, pw) = (dims[2] as usize, dims[3] as usize);
         if dbg {
+            eprintln!("[dbg]   det OV infer: {:.3}s", tinf.elapsed().as_secs_f64());
             eprintln!(
-                "[dbg] db_postprocess ({} boxes): {:.3}s",
-                boxes.len(),
-                t1.elapsed().as_secs_f64()
+                "[dbg] det total ({}x{}): {:.3}s",
+                rw,
+                rh,
+                t0.elapsed().as_secs_f64()
             );
         }
-        let t2 = std::time::Instant::now();
-        let cropped: Vec<Option<(ImageRgb, [cv::Pt; 4])>> = boxes
-            .par_iter()
-            .map(|b| {
-                crop_quad(img, b)
-                    .filter(|c| c.w > 0 && c.h > 0)
-                    .map(|c| (c, *b))
-            })
-            .collect();
-        let mut crops: Vec<ImageRgb> = Vec::with_capacity(boxes.len());
-        let mut kept_boxes: Vec<[cv::Pt; 4]> = Vec::with_capacity(boxes.len());
-        for item in cropped.into_iter().flatten() {
-            crops.push(item.0);
-            kept_boxes.push(item.1);
-        }
-        if dbg {
-            eprintln!(
-                "[dbg] crops ({}): {:.3}s",
-                crops.len(),
-                t2.elapsed().as_secs_f64()
-            );
-        }
-        Ok((crops, kept_boxes))
+        let data = out.get_data::<f32>().map_err(|e| ov_err("det read", e))?;
+        let boxes = postprocess_det(img, data, pw, ph, params)?;
+        Ok(crop_boxes(img, &boxes))
     }
 
     fn recognize(
@@ -581,28 +493,10 @@ impl OvEngine {
         kept_boxes: &[[cv::Pt; 4]],
     ) -> Result<Vec<Option<OcrResult>>, String> {
         let texts = self.recognize_texts(crops)?;
-        let thresh = self.text_score;
-        Ok(texts
-            .into_iter()
-            .zip(kept_boxes)
-            .map(|((t, sc), q)| {
-                if sc < thresh {
-                    return None;
-                }
-                if thresh > 0.0 && t.trim().is_empty() {
-                    return None;
-                }
-                Some(OcrResult {
-                    text: t,
-                    score: sc,
-                    box4: quad_to_box4(q),
-                })
-            })
-            .collect())
+        Ok(filter_results(texts, kept_boxes, self.text_score))
     }
 
     fn recognize_texts(&mut self, crops: &[ImageRgb]) -> Result<Vec<(String, f32)>, String> {
-        use rayon::prelude::*;
         if crops.is_empty() {
             return Ok(Vec::new());
         }
@@ -621,35 +515,12 @@ impl OvEngine {
         let batches = plan_rec_batches(&order, &rec_widths, usize::MAX, 1);
         let mut jobs: Vec<usize> = (0..batches.len()).collect();
         jobs.sort_by_key(|&i| std::cmp::Reverse(rec_widths[batches[i][0]]));
-        let next = AtomicUsize::new(0);
         let chars = &self.chars;
-        let partial: Result<Vec<_>, String> = self
-            .rec
-            .par_iter_mut()
-            .take(jobs.len())
-            .map(|worker| {
-                let mut local = Vec::new();
-                loop {
-                    let job = next.fetch_add(1, Ordering::Relaxed);
-                    if job >= jobs.len() {
-                        break;
-                    }
-                    let bi = jobs[job];
-                    debug_assert_eq!(batches[bi].len(), 1);
-                    let idx = batches[bi][0];
-                    let decoded = rec_single_run(worker, crops, idx, rec_widths[idx], chars)?;
-                    local.push((bi, decoded));
-                }
-                Ok(local)
-            })
-            .collect();
-        let mut texts = vec![(String::new(), 0.0); crops.len()];
-        for shard in partial? {
-            for (bi, decoded) in shard {
-                debug_assert_eq!(batches[bi].len(), 1);
-                texts[batches[bi][0]] = decoded;
-            }
-        }
+        let texts = run_rec_jobs(crops.len(), &mut self.rec, &batches, &jobs, |worker, bi| {
+            debug_assert_eq!(batches[bi].len(), 1);
+            let idx = batches[bi][0];
+            rec_single_run(worker, crops, idx, rec_widths[idx], chars).map(|r| vec![r])
+        })?;
         if dbg {
             eprintln!(
                 "[dbg] rec ({} crops): {:.3}s",
