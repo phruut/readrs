@@ -32,6 +32,10 @@ recipes live in [usage.md](usage.md).
 `(H, W, 3)` RGB/BGR, `(H, W)` gray, or `(H, W, 4)` RGBA/BGRA
 (see [usage.md](usage.md#raw-pixel-input-numpy)).
 
+Encoded images are decoded with a 20,000 px per-side and 512 MiB allocation
+cap, so an oversized or crafted header fails before the pixel buffer is
+allocated.
+
 `resize`/`denoise`/`deskew`/`binarize` are the optional preprocessing flags;
 details and the execution order are in
 [usage.md](usage.md#optional-preprocessing).
@@ -85,7 +89,7 @@ OcrEngine(
 | argument | default | meaning |
 |---|---|---|
 | `model_size` | `"tiny"` | `"tiny"`, `"small"`, or `"medium"`. Sizes not built into this wheel are downloaded once and cached (see [install.md](install.md)). |
-| `threads` | auto | Total CPU budget: physical cores, bounded by process affinity and OS/container quota. A positive value overrides discovery. |
+| `threads` | auto | Total CPU budget: physical cores available to the process, bounded by affinity. A positive value overrides discovery. |
 | `rec_batch` | `1` | Actual maximum crops per recognition tensor. Independent crops share the worker pool. Larger caps are available for tuning. The `ov` backend always uses 1. |
 | `det_max_side` | `1600` | Detector long-side limit; recognition crops still come from the original source. Lower values can miss small text. Values <= 0 restore the reference 4000; positive values must be at least 32. |
 | `det_model_size` | `model_size` | Detection model size. |

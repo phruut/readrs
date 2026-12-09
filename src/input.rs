@@ -12,6 +12,20 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use std::sync::OnceLock;
 
+/// Encoded-image decode caps. A crafted header cannot make the decoder
+/// allocate without bound: 20,000 px per side covers large scans, and 512 MiB
+/// bounds total decoder allocation (the image crate default).
+const MAX_DECODE_SIDE: u32 = 20_000;
+const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits
+}
+
 /// Decode encoded image bytes (jpeg/png/...) into an RGB buffer. The network
 /// wants BGR planes (cv2.imread order), but rather than swapping every pixel
 /// here, the channel index is flipped where the NCHW tensors are filled — so a
@@ -21,18 +35,23 @@ use std::sync::OnceLock;
 /// so phone photos are read upright. Bounds then refer to the oriented image.
 fn decode_rgb(bytes: &[u8], auto_orient: bool) -> Result<ImageRgb, String> {
     use image::ImageDecoder as _;
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let limits = decode_limits();
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
-    let img = if auto_orient {
-        let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
-        let orientation = decoder.orientation().map_err(|e| e.to_string())?;
-        let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
-        img.apply_orientation(orientation);
-        img
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    // Non-PNG decoders ignore the reader limits; set them on the decoder too.
+    decoder.set_limits(limits).map_err(|e| e.to_string())?;
+    let orientation = if auto_orient {
+        Some(decoder.orientation().map_err(|e| e.to_string())?)
     } else {
-        reader.decode().map_err(|e| e.to_string())?
+        None
     };
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    if let Some(orientation) = orientation {
+        img.apply_orientation(orientation);
+    }
     let rgb = img.into_rgb8(); // move (no copy) when already RGB8
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     Ok(ImageRgb {

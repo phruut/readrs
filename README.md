@@ -15,7 +15,7 @@ Python inference package.
   columns and indentation, plus per-line boxes and confidence.
 - **Rust preprocessing.** `resize`, `denoise`, `deskew`, `binarize`; boxes are
   mapped back to the source coordinates.
-- **CPU scheduling.** Physical-core discovery, affinity and container limits,
+- **CPU scheduling.** Physical-core discovery, process affinity and
   independent per-engine budgets.
 - **Code-only wheels.** Weight resolution local -> bundled -> cache -> download;
   `bundled-*` cargo features embed weights.

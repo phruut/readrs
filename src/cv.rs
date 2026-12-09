@@ -6,11 +6,7 @@ pub type Pt = (f64, f64);
 /// Andrew's monotone chain convex hull. Returns hull points CCW.
 pub fn convex_hull(points: &[Pt]) -> Vec<Pt> {
     let mut pts: Vec<Pt> = points.to_vec();
-    pts.sort_by(|a, b| {
-        a.0.partial_cmp(&b.0)
-            .unwrap()
-            .then(a.1.partial_cmp(&b.1).unwrap())
-    });
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     pts.dedup();
     let n = pts.len();
     if n < 3 {
@@ -225,7 +221,7 @@ pub fn box_score_fast(pred: &[f32], w: usize, h: usize, box4: &[Pt; 4]) -> f32 {
         if xints.len() < 2 {
             continue;
         }
-        xints.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        xints.sort_by(|a, b| a.total_cmp(b));
         let mut k = 0;
         while k + 1 < xints.len() {
             let xa = xints[k].max(0.0).round() as i64;

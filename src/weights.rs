@@ -388,8 +388,10 @@ fn plausible_weights(filename: &str, bytes: &[u8]) -> bool {
     }
 }
 
-/// Shared agent for weight downloads: bounded connect and per-read stalls so a
-/// dead mirror cannot hang engine construction forever.
+/// Shared agent for weight downloads: bounded connect, per-read stalls and a
+/// total request deadline, so a dead or trickling mirror cannot hold engine
+/// construction open. The 5-minute cap still allows the 138 MB medium model at
+/// about 4 Mbps.
 fn download_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -397,6 +399,7 @@ fn download_agent() -> &'static ureq::Agent {
             .timeout_connect(std::time::Duration::from_secs(30))
             .timeout_read(std::time::Duration::from_secs(60))
             .timeout_write(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(300))
             .build()
     })
 }

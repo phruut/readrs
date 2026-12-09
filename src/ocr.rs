@@ -367,6 +367,7 @@ impl Engine {
             let outputs = self.det.run(ort::inputs!["x" => tensor])?;
             let (shape, pred) = outputs["fetch_name_0"].try_extract_tensor::<f32>()?;
             check_det_dims(shape.len()).map_err(ort::Error::new)?;
+            check_det_planes(shape[0], shape[1]).map_err(ort::Error::new)?;
             let (ph, pw) = (shape[2] as usize, shape[3] as usize);
             if dbg {
                 eprintln!(
@@ -1057,8 +1058,21 @@ pub(crate) fn prepare_det_input(
 }
 
 pub(crate) fn check_det_dims(dims: usize) -> Result<(), String> {
-    if dims < 4 {
-        return Err(format!("detector output has {dims} dims, expected 4"));
+    if dims != 4 {
+        return Err(format!(
+            "detector output has {dims} dims, expected 4 ([1, 1, H, W])"
+        ));
+    }
+    Ok(())
+}
+
+/// Require the PP-OCR single-page, single-channel planes the DB post-process
+/// assumes; extra planes would be flattened into image rows and shift boxes.
+pub(crate) fn check_det_planes(batch: i64, channels: i64) -> Result<(), String> {
+    if batch != 1 || channels != 1 {
+        return Err(format!(
+            "detector output shape [{batch}, {channels}, H, W], expected [1, 1, H, W]"
+        ));
     }
     Ok(())
 }
@@ -1447,6 +1461,15 @@ mod tests {
         let (w2, h2) = det_resize_dims(900, 800, 1600);
         assert!((w2 as i64 - 900).abs() <= 32 && (h2 as i64 - 800).abs() <= 32);
         assert!(w2 % 32 == 0 && h2 % 32 == 0);
+    }
+
+    #[test]
+    fn det_shape_must_be_single_page_single_channel() {
+        assert!(check_det_dims(4).is_ok());
+        assert!(check_det_dims(5).is_err());
+        assert!(check_det_planes(1, 1).is_ok());
+        assert!(check_det_planes(2, 1).is_err());
+        assert!(check_det_planes(1, 3).is_err());
     }
 
     #[test]

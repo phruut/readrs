@@ -407,34 +407,36 @@ fn new_ov_engine(
     };
     let (det_xml_asset, det_bin_asset) = ir_det_assets(det_size);
     let (rec_xml_asset, rec_bin_asset) = ir_rec_assets(rec_size);
-    let (det_xml, det_src) = ir_file_resolved(
+    let (det_xml, det_xml_src) = ir_file_resolved(
         ir_dir.as_deref(),
         det_size,
         "det.xml",
         det_xml_asset,
         cache_root,
     )?;
-    let (det_bin, _) = ir_file_resolved(
+    let (det_bin, det_bin_src) = ir_file_resolved(
         ir_dir.as_deref(),
         det_size,
         "det.bin",
         det_bin_asset,
         cache_root,
     )?;
-    let (rec_xml, rec_src) = ir_file_resolved(
+    let (rec_xml, rec_xml_src) = ir_file_resolved(
         ir_dir.as_deref(),
         rec_size,
         "rec.xml",
         rec_xml_asset,
         cache_root,
     )?;
-    let (rec_bin, _) = ir_file_resolved(
+    let (rec_bin, rec_bin_src) = ir_file_resolved(
         ir_dir.as_deref(),
         rec_size,
         "rec.bin",
         rec_bin_asset,
         cache_root,
     )?;
+    let det_src = combine_sources(det_xml_src, det_bin_src);
+    let rec_src = combine_sources(rec_xml_src, rec_bin_src);
     let mut engine = BackendEngine::Ov(
         ov_backend::OvEngine::from_files(
             det_size,
@@ -529,6 +531,23 @@ fn ir_file_resolved(
         "pass OV_IR_DIR or model_dir with local IR weights for offline use",
     )?;
     Ok((cache.join(filename), source))
+}
+
+/// One provenance value for a model whose XML and BIN files resolve
+/// separately: the weaker source wins, so a downloaded half cannot hide
+/// behind a cached or local one.
+#[cfg(any(feature = "openvino-backend", test))]
+fn combine_sources(a: &'static str, b: &'static str) -> &'static str {
+    let rank = |s: &str| match s {
+        "local" => 0,
+        "cached" => 1,
+        _ => 2,
+    };
+    if rank(a) >= rank(b) {
+        a
+    } else {
+        b
+    }
 }
 
 pub(crate) fn run_ocr(
@@ -703,5 +722,13 @@ mod tests {
         // a typo must not map to `false`; it is ignored (with a warning) instead
         assert_eq!(parse_bool("yes"), None);
         assert_eq!(parse_bool(""), None);
+    }
+
+    #[test]
+    fn provenance_uses_the_weaker_of_xml_and_bin() {
+        assert_eq!(combine_sources("local", "local"), "local");
+        assert_eq!(combine_sources("local", "cached"), "cached");
+        assert_eq!(combine_sources("cached", "downloaded"), "downloaded");
+        assert_eq!(combine_sources("downloaded", "local"), "downloaded");
     }
 }

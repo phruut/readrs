@@ -151,8 +151,8 @@ dispatching largest estimated jobs first. Scatter results back by crop index
 to preserve output order. Benchmark queue overhead for sparse images.
 
 Provide independent detector-thread, recognition-worker, and per-recognizer
-thread controls. The present physical-core count reads all of `/proc/cpuinfo`
-and does not intersect CPU affinity or container quotas; off Linux it falls
+thread controls. The then-current physical-core count read all of `/proc/cpuinfo`
+and did not intersect CPU affinity or container quotas; off Linux it fell
 back to logical parallelism. The default pool cap of 8 also means hosts with
 more than 8 physical cores no longer get single-threaded recognizers.
 
@@ -368,7 +368,7 @@ The remaining sections describe the v1.0.2 optimizations and historical probes.
 ### Resolved defaults
 | Setting | Automatic behavior |
 |---|---|
-| Total CPU budget | Available physical cores, bounded by process affinity and OS/container CPU quota |
+| Total CPU budget | Available physical cores, bounded by process affinity |
 | Detector threads | Up to 8 within that budget |
 | Normal recognition pool | One worker per core up to 32; medium capped at 8; intra-op threads split within budget |
 | Sparse wide recognition | Up to four sessions with up to four threads each, used instead of the normal pool for a few long lines |

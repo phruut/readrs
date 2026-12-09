@@ -181,12 +181,16 @@ pub fn extract_text_and_bounds(results: &[OcrResult]) -> (String, Vec<(usize, Bo
         column_items.push(items);
     }
 
-    // sort columns left to right by avg x1
-    column_items.sort_by(|a, b| {
-        let ma = mean(&a.iter().map(|i| i.x1).collect::<Vec<_>>());
-        let mb = mean(&b.iter().map(|i| i.x1).collect::<Vec<_>>());
-        ma.partial_cmp(&mb).unwrap()
-    });
+    // sort columns left to right by avg x1; compute each mean once
+    let mut keyed: Vec<(f64, Vec<Item>)> = column_items
+        .into_iter()
+        .map(|items| {
+            let mean_x = items.iter().map(|i| i.x1).sum::<f64>() / items.len() as f64;
+            (mean_x, items)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let column_items: Vec<Vec<Item>> = keyed.into_iter().map(|(_, items)| items).collect();
 
     let mut full_text_parts: Vec<String> = Vec::new();
     for items in &column_items {

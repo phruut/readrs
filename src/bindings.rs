@@ -75,7 +75,7 @@ impl OcrEngine {
     ///         (`.../readrs/v<VERSION>`). An override is unversioned so
     ///         upgrades reuse the same files.
     ///     threads: total CPU budget; defaults to available physical cores,
-    ///         respecting affinity and container limits.
+    ///         respecting process affinity.
     ///     rec_batch: actual recognition batch cap (default 1).
     ///     det_max_side: detector longer-side cap (default 1600).
     ///     det_min_side: detector minimum short side (default 736; 0 disables

@@ -14,8 +14,10 @@ import json
 import math
 import os
 import shutil
+import struct
 import threading
 import time
+import zlib
 
 import pytest
 import readrs
@@ -305,6 +307,15 @@ def test_invalid_options_and_batch_errors():
     with pytest.raises(RuntimeError, match="image 1"):
         eng.ocr_batch([_small(), b"invalid"], batch_size=1)
     assert eng.ocr(_small())["bounds"]  # an error must not poison the engine
+
+
+def test_oversized_image_rejected_before_decode():
+    # F8: a crafted header must not make the decoder allocate a huge buffer.
+    data = bytearray(_small())
+    struct.pack_into(">II", data, 16, 100_000, 100_000)  # PNG IHDR width/height
+    data[29:33] = struct.pack(">I", zlib.crc32(bytes(data[12:29])))
+    with pytest.raises(RuntimeError, match="size exceeds limit"):
+        readrs.ocr(bytes(data))
 
 
 @requires_ort
@@ -641,7 +652,8 @@ def test_det_only_matches_ocr_boxes():
 
 
 def test_det_does_not_extract_crops(capfd, monkeypatch):
-    # F3: detection-only calls must not pay for recognition crops.
+    # F3/T8: detection-only calls must not pay for recognition crops, and this
+    # debug observable doubles as the regression guard.
     monkeypatch.setenv("OCR_DEBUG", "1")
     eng = readrs.OcrEngine(model_size="tiny", threads=2)
     data = _small()
