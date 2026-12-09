@@ -97,8 +97,8 @@ OcrEngine(
 | argument | default | meaning |
 |---|---|---|
 | `model_size` | `"tiny"` | `"tiny"`, `"small"`, or `"medium"`. Sizes not built into this wheel are downloaded once and cached (see [install.md](install.md)). |
-| `threads` | auto | Total CPU budget: physical cores available to the process, bounded by affinity. A positive value overrides discovery. |
-| `rec_batch` | `1` | Actual maximum crops per recognition tensor. Independent crops share the worker pool. Larger caps are available for tuning. The `ov` backend always uses 1. |
+| `threads` | auto | Total CPU budget: physical cores available to the process, intersected with CPU affinity and any cgroup v1/v2 CPU quota, and capped by logical cores; when cgroup files are absent or unreadable, affinity/physical cores are used. A positive value overrides discovery. Maximum 1024: a larger constructor value raises `ValueError`, while a larger `OCR_THREADS` value warns and is clamped to 1024. |
+| `rec_batch` | `1` | Actual maximum crops per recognition tensor. Independent crops share the worker pool. Larger caps are available for tuning, up to 256; a larger constructor value raises `ValueError`, while a larger `OCR_REC_BATCH` value warns and is clamped to 256. The `ov` backend always uses 1. |
 | `det_max_side` | `1600` | Detector long-side limit; recognition crops come from the working image (the resized image when `resize=True`). Lower values can miss small text. Values <= 0 restore the reference 4000; positive values must be at least 32. |
 | `det_model_size` | `model_size` | Detection model size. |
 | `rec_model_size` | `model_size` | Recognition model size. Mixing sizes (e.g. `OcrEngine("tiny", rec_model_size="small")`) loads a fast detector with a more accurate recognizer in one engine. |
@@ -115,7 +115,8 @@ OcrEngine(
 | `backend` | wheel's runtime | `"ort"` (default wheel) or `"ov"` (OpenVINO wheel). Passing a backend the wheel wasn't built with raises a clear error. `"ov"` reads IR weights: explicit `model_dir` beats `OV_IR_DIR`, which beats `READRS_MODEL_DIR`; always uses singleton `rec_batch`. |
 
 Out-of-range values (or an unknown `model_size`/`backend`) raise `ValueError`;
-validation happens before any weight lookup or download.
+negative values for unsigned arguments also raise `ValueError` (not
+`OverflowError`). Validation happens before any weight lookup or download.
 
 Custom ONNX (`ort`) weights must expose the PP-OCR input/output names `x` /
 `fetch_name_0`, or a single unambiguous input and output name; ambiguous names
@@ -136,17 +137,22 @@ Unless marked otherwise, a variable applies to both wheels; entries marked
 "ORT builds" are read by the ONNX Runtime backend only, "OV builds" by the
 OpenVINO backend only. Boolean flags accept `1`/`0` or `true`/`false`,
 case-insensitive; any other value is ignored with a warning and the flag's
-default applies.
+default applies. For parsed numeric variables, an invalid, zero or negative
+value warns and uses the default, and a value above a cap warns and is clamped;
+the matching constructor argument raises `ValueError` instead.
+`RAYON_NUM_THREADS` is consumed by Rayon itself and is not parsed or warned on
+by readrs.
 
 | variable | overrides |
 |---|---|
-| `OCR_THREADS` | total CPU budget (`threads`) |
+| `OCR_THREADS` | total CPU budget (`threads`); values above 1024 warn and clamp to 1024 |
+| `OCR_REC_BATCH` | recognition batch cap (`rec_batch`); values above 256 warn and clamp to 256 |
 | `OCR_DET_THREADS` | detector threads (default at most 8; may be raised within the budget) |
 | `REC_POOL` | recognition worker pool size |
 | `REC_BUDGET` | recognition scheduling budget (ORT builds) |
 | `RAYON_NUM_THREADS` | engine-local image/geometry pool |
 | `OCR_REC_MIN_WIDTH` | padding floor (`rec_min_width`) |
-| `OCR_DET_MIN_SIDE` | minimum detector short side (`det_min_side`) |
+| `OCR_DET_MIN_SIDE` | minimum detector short side (`det_min_side`); invalid, zero and negative env values warn and use the default |
 | `OCR_DET_THRESH` | probability-map threshold (`det_thresh`) |
 | `OCR_DET_BOX_THRESH` | box score threshold (`det_box_thresh`) |
 | `OCR_DET_UNCLIP_RATIO` | unclip ratio (`det_unclip_ratio`) |
@@ -157,7 +163,7 @@ default applies.
 | `OCR_PREPACK` | weight prepacking (ORT builds) |
 | `OCR_DET_SPIN` / `OCR_REC_SPIN` | worker spin during inference (ORT builds) |
 | `OCR_APPROX_GELU` | approximate GELU (ORT builds). Stays off: its measured end-to-end benefit was inconsistent and it changed a detection. |
-| `OCR_DEBUG` | `[dbg]` timing lines on stderr |
+| `OCR_DEBUG` | `[dbg]` timing lines on stderr; strict boolean: `1`/`true` on, `0`/`false` off; an unknown value warns and stays off |
 | `OV_NUM_STREAMS` | OpenVINO streams for the compiled models (OV builds; default 1 for the detector and `min(pool, 4)` for recognition) |
 | `READRS_MODEL_DIR` | default `model_dir` |
 | `READRS_CACHE_DIR` | default `cache_dir` |
@@ -166,6 +172,9 @@ default applies.
 
 ## Parallelism
 
+- The default CPU budget intersects cgroup v1 (`cpu.cfs_quota_us`) and v2
+  (`cpu.max`) quotas with process affinity and logical core count; absent or
+  unreadable cgroup files fall back to affinity/physical cores.
 - The detector defaults to at most **8** threads within the CPU budget;
   `OCR_DET_THREADS` can raise it (up to the budget) or lower it.
 - Recognition uses up to one worker per available physical core, capped at 32
