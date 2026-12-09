@@ -38,6 +38,8 @@ pub struct Transform {
     sx: f64, // resized -> original scale (origW / resizedW)
     sy: f64,
     deskew: Option<DeskewInv>,
+    orig_w: u32, // original image size, for clamping mapped boxes
+    orig_h: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +95,24 @@ impl Transform {
             maxy.round() as i32,
         ]
     }
+
+    /// Clamp a mapped box to the original image this transform was built from.
+    pub fn clamp_mapped(&self, b: [i32; 4]) -> [i32; 4] {
+        Self::clamp_box(b, self.orig_w, self.orig_h)
+    }
+
+    /// Clamp a mapped box to the original image's `[0, w] x [0, h]` range.
+    /// The deskewed canvas can extend past the original, so mapped corners
+    /// may otherwise land outside the image the caller supplied.
+    pub fn clamp_box(b: [i32; 4], w: u32, h: u32) -> [i32; 4] {
+        let (max_x, max_y) = (w as i32, h as i32);
+        [
+            b[0].clamp(0, max_x),
+            b[1].clamp(0, max_y),
+            b[2].clamp(0, max_x),
+            b[3].clamp(0, max_y),
+        ]
+    }
 }
 
 /// Apply the enabled preprocessing steps to an RGB image, in optimal order.
@@ -112,6 +132,8 @@ pub fn preprocess(img: ImageRgb, o: &PreOpts) -> (ImageRgb, Transform) {
         sx,
         sy,
         deskew: None,
+        orig_w: orig_w as u32,
+        orig_h: orig_h as u32,
     };
 
     if !o.any_gray() {
@@ -615,5 +637,44 @@ mod tests {
         let src: Vec<u8> = (0..w * h).map(|i| ((i * 37) % 256) as u8).collect();
         let out = sauvola(&src, w, h);
         assert!(out.iter().all(|&v| v == 0 || v == 255));
+    }
+
+    #[test]
+    fn clamp_box_limits_to_original_size() {
+        assert_eq!(
+            Transform::clamp_box([10, 10, 20, 20], 100, 80),
+            [10, 10, 20, 20]
+        );
+        assert_eq!(
+            Transform::clamp_box([-5, -3, 120, 90], 100, 80),
+            [0, 0, 100, 80]
+        );
+        assert_eq!(
+            Transform::clamp_box([-1000, -1000, 100_000, 100_000], 640, 480),
+            [0, 0, 640, 480]
+        );
+    }
+
+    #[test]
+    fn mapped_box_is_clamped_to_original() {
+        // A rotated canvas extends beyond the original; a corner can map to a
+        // negative coordinate. The map math is unchanged, the result is clamped.
+        let t = Transform {
+            sx: 2.0,
+            sy: 2.0,
+            deskew: Some(DeskewInv {
+                angle_applied_deg: 10.0,
+                rw: 100.0,
+                rh: 100.0,
+                dw: 117.0,
+                dh: 117.0,
+            }),
+            orig_w: 200,
+            orig_h: 200,
+        };
+        let mapped = t.map_box([0, 0, 100, 100]);
+        assert!(mapped[0] < 0 || mapped[1] < 0 || mapped[2] > 200 || mapped[3] > 200);
+        let clamped = t.clamp_mapped(mapped);
+        assert!(clamped.iter().all(|&v| (0..=200).contains(&v)));
     }
 }
