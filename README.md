@@ -43,6 +43,10 @@ Python. The ONNX Runtime wheel is the default. The OpenVINO wheel is optional
 and not faster on every CPU. Platform matrix, glibc floors and the measured
 comparison are in [docs/install.md](docs/install.md).
 
+**Install exactly one readrs wheel per environment.** Both wheels ship the same
+`readrs` package and overwrite each other's extension; uninstall one before
+installing the other.
+
 ## Quick start
 
 ```python
@@ -112,17 +116,21 @@ cached. Local layout:
 ```
 
 OpenVINO reads `det.xml`, `det.bin`, `rec.xml`, `rec.bin` from the same
-folders. Build from a git clone with `--features bundled-tiny`, `bundled-small`,
-`bundled-medium`, or `bundled-all` to embed weights. See
+folders. Bundled weights are ORT-only: `--features bundled-tiny`,
+`bundled-small`, `bundled-medium` or `bundled-all` embed ONNX weights only with
+the `ort-backend` feature; the OpenVINO backend uses IR files instead. A bundled
+build needs a git clone because the source archive (sdist) ships only the
+character dictionaries, not the `.onnx` weights. See
 [docs/development.md](docs/development.md).
 
 ## How it works
 
 The detector runs the PP-OCRv6 detection model on a resized image, turns the
-detection map into quadrilateral boxes, and crops from the source resolution.
-The recognizer reads each crop and decodes the character sequence. A layout pass
-rebuilds reading order and `structured_text`. Python only marshals input and
-output; the image pipeline and post-processing are Rust.
+detection map into quadrilateral boxes, and crops from the working image (the
+resized image when `resize=True`); bounds are mapped back to the original
+input. The recognizer reads each crop and decodes the character sequence. A
+layout pass rebuilds reading order and `structured_text`. Python only marshals
+input and output; the image pipeline and post-processing are Rust.
 
 ## Performance
 
@@ -143,6 +151,7 @@ the repo.
 
 ## License
 
-MIT. readrs began as a fork of
+MIT covers the readrs code; bundled runtimes and model weights have their own
+terms; see `THIRD_PARTY_LICENSES.md`. readrs began as a fork of
 [cnmoro/faster-paddle](https://github.com/cnmoro/faster-paddle). The OCR
 pipeline follows PaddleOCR's PP-OCRv6 models.

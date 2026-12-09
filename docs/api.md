@@ -10,7 +10,7 @@ recipes live in [usage.md](usage.md).
 | `readrs.ocr(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", auto_orient=True) -> dict` | OCR encoded image bytes or a uint8 numpy array (shared default engine). |
 | `readrs.ocr_batch(images, *, batch_size=4, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", auto_orient=True) -> list[dict]` | OCR multiple encoded images/arrays; results preserve input order. |
 | `readrs.ocr_base64(image_base64, resize=False, denoise=False, deskew=False, binarize=False, auto_orient=True) -> dict` | OCR a base64 image string. |
-| `readrs.prepare(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", return_array=False, auto_orient=True) -> bytes` | Preprocess only; PNG bytes by default, `(H, W, 3)` numpy array with `return_array=True`. Encoded bytes without an orientation tag pass through unchanged when no option is set; array input is returned as the layout-converted `(H, W, 3)` array regardless of `return_array`. |
+| `readrs.prepare(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", return_array=False, auto_orient=True) -> bytes or numpy.ndarray` | Preprocess only; PNG bytes by default, `(H, W, 3)` numpy array with `return_array=True`. Encoded bytes without an orientation tag pass through unchanged when no option is set; array input is returned as the layout-converted `(H, W, 3)` array regardless of `return_array`. |
 
 ## OcrEngine
 
@@ -19,10 +19,10 @@ recipes live in [usage.md](usage.md).
 | `OcrEngine(...)` | Construct a reusable engine (see below for every argument). |
 | `OcrEngine.ocr(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", auto_orient=True) -> dict` | OCR encoded image bytes or a uint8 numpy array. |
 | `OcrEngine.ocr_batch(images, *, batch_size=4, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", auto_orient=True) -> list[dict]` | OCR multiple encoded images/arrays; results preserve input order. |
-| `OcrEngine.rec(crops, colorspace="rgb", auto_orient=True) -> list[{"text": str, "confidence": float}]` | Recognize pre-cropped line images (bytes or arrays), skipping detection; input order preserved. Every read is returned: `text_score` filtering applies only to `ocr`/`ocr_batch`. |
-| `OcrEngine.det(image, colorspace="rgb", auto_orient=True) -> list[{"topLeftCoord": (x1, y1), "bottomRightCoord": (x2, y2)}]` | Detect text boxes without recognizing; only detection runs per call, but the engine still loads both model sets at construction. |
+| `OcrEngine.rec(crops, colorspace="rgb", auto_orient=True) -> list[{"text": str, "confidence": float}]` | Recognize pre-cropped line images (bytes or arrays), skipping detection; input order preserved. Every read is returned: `text_score` filtering applies to `ocr`/`ocr_batch` and `ocr_base64`, never to `rec`. |
+| `OcrEngine.det(image, colorspace="rgb", auto_orient=True) -> list[{"topLeftCoord": (x1, y1), "bottomRightCoord": (x2, y2)}]` | Detect text boxes without recognizing; only detection runs per call, but the engine still loads both model sets at construction. This method has no `resize`/`denoise`/`deskew`/`binarize` flags and reports boxes on the raw decoded input; if preprocessing matters, call `ocr(...)` or use `prepare(..., return_array=True)` and pass the prepared image to `det`. |
 | `OcrEngine.ocr_base64(image_base64, resize=False, denoise=False, deskew=False, binarize=False, auto_orient=True) -> dict` | OCR a base64 image string. |
-| `OcrEngine.prepare(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", return_array=False, auto_orient=True) -> bytes` | Preprocess only; PNG bytes by default, `(H, W, 3)` numpy array with `return_array=True`. Encoded bytes without an orientation tag pass through unchanged when no option is set; array input is returned as the layout-converted `(H, W, 3)` array regardless of `return_array`. |
+| `OcrEngine.prepare(image, resize=False, denoise=False, deskew=False, binarize=False, colorspace="rgb", return_array=False, auto_orient=True) -> bytes or numpy.ndarray` | Preprocess only; PNG bytes by default, `(H, W, 3)` numpy array with `return_array=True`. Encoded bytes without an orientation tag pass through unchanged when no option is set; array input is returned as the layout-converted `(H, W, 3)` array regardless of `return_array`. |
 | `OcrEngine.config` | Read-only dict of resolved settings (see Diagnostics). |
 
 ## Inputs
@@ -33,8 +33,15 @@ recipes live in [usage.md](usage.md).
 (see [usage.md](usage.md#raw-pixel-input-numpy)).
 
 Encoded images are decoded with a 20,000 px per-side and 512 MiB allocation
-cap, so an oversized or crafted header fails before the pixel buffer is
-allocated.
+cap. The same 512 MiB cap also bounds the final decoded RGB buffer: the expected
+RGB byte count is checked before the image is expanded, so an oversized or
+crafted header fails with a clear error before either the decoder buffer or the
+final RGB buffer is allocated.
+
+`ocr_base64` accepts the standard base64 alphabet with `=` padding only: no
+whitespace, no URL-safe alphabet, and no `data:image/...;base64,` URI prefix.
+Strip a prefix and whitespace before calling; otherwise decoding fails with an
+invalid-base64 error.
 
 `resize`/`denoise`/`deskew`/`binarize` are the optional preprocessing flags;
 details and the execution order are in
@@ -91,10 +98,10 @@ OcrEngine(
 | `model_size` | `"tiny"` | `"tiny"`, `"small"`, or `"medium"`. Sizes not built into this wheel are downloaded once and cached (see [install.md](install.md)). |
 | `threads` | auto | Total CPU budget: physical cores available to the process, bounded by affinity. A positive value overrides discovery. |
 | `rec_batch` | `1` | Actual maximum crops per recognition tensor. Independent crops share the worker pool. Larger caps are available for tuning. The `ov` backend always uses 1. |
-| `det_max_side` | `1600` | Detector long-side limit; recognition crops still come from the original source. Lower values can miss small text. Values <= 0 restore the reference 4000; positive values must be at least 32. |
+| `det_max_side` | `1600` | Detector long-side limit; recognition crops come from the working image (the resized image when `resize=True`). Lower values can miss small text. Values <= 0 restore the reference 4000; positive values must be at least 32. |
 | `det_model_size` | `model_size` | Detection model size. |
 | `rec_model_size` | `model_size` | Recognition model size. Mixing sizes (e.g. `OcrEngine("tiny", rec_model_size="small")`) loads a fast detector with a more accurate recognizer in one engine. |
-| `model_dir` | `READRS_MODEL_DIR` | Directory with local weights. Each needed size falls back to bundled weights (if built in), then cache, then a one-time download. Local files win, so a code-only build stays fully offline. |
+| `model_dir` | `READRS_MODEL_DIR` | Directory with local weights. Each needed size falls back to bundled weights (if built in), then cache, then a one-time download. Local files win and are trusted as-is (not checksum-pinned); official downloads and cache hits are SHA-256 verified before use. |
 | `cache_dir` | `READRS_CACHE_DIR` | Download cache root (`{cache_dir}/{size}/`, unversioned). Defaults to the OS cache (`.../readrs/v<VERSION>`). |
 | `det_min_side` | `736` | Minimum detector short side (nonnegative). Set `0` to disable minimum-side upscaling. Dimensions are still rounded to multiples of 32. |
 | `rec_min_width` | 64 tiny, 96 small, 320 medium | Recognition padding floor. Set `320` for the reference padding behavior. Shorter padding changes context and can change text/confidence; validate your languages and documents when migrating. Valid range 64-3200. OpenVINO's smallest compiled bucket is 320, so values below 320 do not shrink the recognition tensor. |
@@ -102,7 +109,7 @@ OcrEngine(
 | `det_box_thresh` | 0.40 tiny, 0.45 small/medium | Minimum box score for a detected box, `0.0`-`1.0`. |
 | `det_unclip_ratio` | `1.4` | Box expansion ratio (`unclip`), `0.0`-`5.0`. |
 | `det_max_candidates` | `3000` | Maximum detection components examined before box scoring, `1`-`10000`. The scan stops at the cap; this is a work bound, not a top-N by score. Raise it on very noisy pages if later high-score boxes matter. |
-| `text_score` | `0.0` (keep all) | Drop reads whose confidence is below this, `0.0`-`1.0`. Applies to `ocr`/`ocr_batch` only; when set above zero, whitespace-only reads are dropped as well. `rec` never filters. |
+| `text_score` | `0.0` (keep all) | Drop reads whose confidence is below this, `0.0`-`1.0`. Applies to `ocr`/`ocr_batch` and `ocr_base64`; when set above zero, whitespace-only reads are dropped as well. `rec` never filters. |
 | `det_use_dilation` | `False` | 2x2 OR-dilate the detection mask before connected components. Merges components with small gaps between them. |
 | `backend` | wheel's runtime | `"ort"` (default wheel) or `"ov"` (OpenVINO wheel). Passing a backend the wheel wasn't built with raises a clear error. `"ov"` reads IR weights: explicit `model_dir` beats `OV_IR_DIR`, which beats `READRS_MODEL_DIR`; always uses singleton `rec_batch`. |
 

@@ -73,9 +73,9 @@ results = readrs.ocr_batch(images, batch_size=4, resize=True)
 ```
 
 `ocr_batch(images, *, batch_size=4, resize=False, denoise=False, deskew=False,
-binarize=False, auto_orient=True)` processes bounded windows of **images**. It
-decodes and preprocesses in parallel and schedules recognition crops across
-pages. Each page keeps its own detector resolution and coordinate transform.
+binarize=False, colorspace="rgb", auto_orient=True)` processes bounded windows
+of **images**. It decodes and preprocesses in parallel and schedules recognition
+crops across pages. Each page keeps its own detector resolution and coordinate transform.
 `batch_size` controls the number of decoded pages resident in a window; it is
 independent of `rec_batch`. Input bytes are borrowed when possible. An empty
 list returns `[]`; invalid images raise an error with their zero-based input
@@ -140,10 +140,13 @@ result = engine.ocr(prepared)
 
 A spatial reconstruction that reads **left-to-right, top-to-bottom** while
 preserving the visual layout: vertical whitespace gaps split the page into
-columns/panes (each read fully before the next), and within each one the rows
-are laid out as a monospace grid, so indentation (tree nesting) and aligned
-sub-columns (key/value tables) are kept. Single-glyph UI icon noise is
-dropped.
+columns/panes, and within each one the rows are laid out as a monospace grid,
+so indentation (tree nesting) is kept. When two panes look like a wide key/value
+table, rows on opposite sides of the gutter are merged: a key and its value on
+the same line stay together instead of all keys being read before all values.
+Only small, isolated single-glyph UI icon noise is dropped; single-character
+alphanumeric cells (for example `5` or `A`) and code punctuation (for example
+`{` and `}`) are kept. `text` and `bounds` always retain every item.
 
 Use **`structured_text`** for screenshots, forms, table/tree UIs, and code:
 anything where spatial structure carries meaning. Use **`text`** for dense
@@ -167,3 +170,45 @@ Setting                                            Value
         request_timeout_seconds                    30
         cache_size_mb                              512
 ```
+
+## Design decisions and limits
+
+These are deliberate tradeoffs in 2.0.0, not defects:
+
+- **OpenVINO recognition buckets start at 320 px.** Short crops pad to 320 and
+  CTC ignores the trailing blanks, so text is unchanged but short crops can cost
+  more work than on ONNX Runtime.
+- **`det_max_candidates` is a raster-order pre-score cap** (default 3000), not a
+  top-N by score. On very noisy pages a later high-score box may never be
+  examined; raising the cap is the user-side remedy.
+- **Weights live in git, not Git LFS.** A clone pays about 168 MB of ONNX data;
+  the sdist excludes every `.onnx` file, so a bundled build needs a git clone.
+- **glibc compatibility shims** forward `__isoc23_strtol*` to the older `strtol`
+  on pre-2.38 glibc. One theoretical divergence remains: C23 `0b` base-0
+  prefixes are not honored. Only ONNX Runtime's internal parsing can reach it;
+  the alternative is not loading on older glibc.
+- **Animated and multi-page inputs decode the first frame or page only.** GIF
+  and TIFF are listed as supported, but later frames or pages are ignored.
+- **One backend per released wheel.** Building with both features enabled
+  defaults to ONNX Runtime (`__runtime_build__` reports ORT), while
+  `config["ov_runtime"]` can still be present. Install exactly one wheel per
+  environment (see [install.md](install.md)).
+- **`bounds` keys follow detector order**, which can differ from the reading
+  order used by `text`; both views are always returned so callers can choose.
+- **`rec_batch` defaults to 1.** Larger values only group crops as a tuning
+  feature and are not a latency guarantee.
+- **Local `model_dir` weights are trusted** and not checksum-pinned; downloads
+  and cache hits are SHA-256 verified before use.
+- **The cache is versioned by `v<version>`** under the OS cache folder unless
+  `cache_dir`/`READRS_CACHE_DIR` overrides it, in which case the same location
+  is reused across upgrades.
+- **No PyPI release.** Wheels are GitHub release assets only.
+- **Layout is a heuristic port** of the paddle-ocr-api reading-order logic
+  (center-x gaps and median heights), not a general layout engine. `text` and
+  `structured_text` can disagree, and both are returned.
+- **Wide-gap tables are merged row-aligned** instead of being read pane-major,
+  so the key/value example above is reproducible. See
+  [`structured_text`](#structured_text).
+- **The ORT and OV wheels share the `readrs` package name**, so installing both
+  in one environment overwrites the extension; install exactly one and
+  uninstall one before the other.

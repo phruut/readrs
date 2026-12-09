@@ -68,13 +68,19 @@ Construction also matters: the singleton candidate's 16 sessions took roughly
 winner need not win for one-shot cold requests.
 
 ### Pipeline and where time goes
-`src/lib.rs` decodes image bytes, optionally preprocesses, locks the engine,
-runs OCR, reconstructs two text layouts, maps coordinates, and creates Python
-dictionaries. `src/ocr.rs` resizes/normalizes for detection, runs the detector,
+`src/input.rs` decodes image bytes and applies the decode limits.
+`src/bindings.rs` parses input, locks the engine and creates the Python
+dictionaries; `src/engine.rs` runs OCR, reconstructs both text layouts and maps
+boxes back to the source. `src/ocr.rs` resizes/normalizes for detection, runs the detector,
 decodes DB components into quads, extracts all full-resolution crops, plans
 recognition batches, runs them across a session pool, and greedily decodes CTC.
 `src/cv.rs` supplies hulls, rectangles, scores, and warps. `src/preprocess.rs`
-contains optional resize/NLM/deskew/Sauvola. `src/layout.rs` builds both texts.
+contains optional resize/NLM/deskew/Sauvola. `src/layout.rs` builds both texts,
+and `src/weights.rs` resolves, verifies and caches model files.
+
+Paths and line numbers in this historical log reflect the audited commit; the
+current pipeline is split across those modules, so treat the old line numbers
+as historical.
 
 A separate instrumented baseline on the screenshot showed these approximate
 warm stage times. They are diagnostic samples with logging, not the medians
@@ -141,7 +147,8 @@ detections. Compare text and confidence on real short words, punctuation,
 non-Latin strings, and long lines before making width changes the default.
 
 ### 2. Replace static recognition assignment and tune CPU budgets
-Locations: `src/lib.rs:235–259`, `src/ocr.rs:76–104`, `:221–235`.
+Locations (historical line numbers): `src/engine.rs` (worker pool and session
+construction), `src/ocr.rs:76–104`, `:221–235` (recognition batch planning).
 
 Batches are sorted by width and assigned round-robin to sessions. Workers do
 not take remaining work from a slower worker. Since actual padded cost is
@@ -291,10 +298,12 @@ fixture does not cover.
 5. Pursue domain-specific heads/detect-free APIs and measured Rust hotspots.
 
 `cargo build --release` and `cargo test --release` succeeded; all 17 Rust tests
-passed. The full Python integration suite was not run. Existing tests mostly
-exercise tiny on one fixture; the speed guard is an absolute six-second limit,
-and the CI workflow builds/publishes without a test job. Those checks cannot
-validate the proposed changes or detect modest latency regressions.
+passed. The full Python integration suite was not run in that review. Existing
+tests mostly exercise tiny on one fixture, and the speed guard is an absolute
+six-second limit. The current CI matrix does build wheels and run Rust and
+Python tests before publishing on each platform, but those checks still cannot
+validate the proposed changes or detect modest latency regressions on a shared
+runner.
 
 ### Reproducing this audit
 With a release-built extension importable and Pillow installed, run from the
@@ -382,7 +391,8 @@ The remaining sections describe the v1.0.2 optimizations and historical probes.
 This table describes the ONNX Runtime backend. The OpenVINO backend differs:
 its recognition pool defaults to 2 workers instead of one per core, recognition
 batches are singletons, it compiles one static model per width bucket, and it
-budgets one stream per worker instead of ORT's spinning session setup. See
+caps recognition streams at `min(pool, 4)` (`OV_NUM_STREAMS`) instead of ORT's
+spinning session setup. See
 [api.md](api.md#parallelism).
 
 `engine.config` exposes the resolved settings. `threads` overrides detection of
