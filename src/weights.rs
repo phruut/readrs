@@ -32,96 +32,59 @@ const MEDIUM_REC: &[u8] = include_bytes!("../models/medium/rec.onnx");
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 // Release hosting the downloadable weights, published by the manual Models
-// workflow (.github/workflows/models.yml). The tag is deliberately NOT tied to
-// the crate version: weight assets are shared by every library version, so
-// version releases stay wheels-only. Bump this tag if weights ever change.
+// workflow (.github/workflows/models.yml). The tag, publish platform, OpenVINO
+// version and every pinned digest/size live in models/models.json, the single
+// source of truth shared by the workflow, this runtime and the tests. The tag
+// is deliberately NOT tied to the crate version: weight assets are shared by
+// every library version, so version releases stay wheels-only. A weight change
+// must mint a new tag and update the manifest in the same commit.
 const RELEASE_BASE: &str = "https://github.com/phruut/readrs/releases/download";
-const MODELS_TAG: &str = "models-v1";
+const MODEL_MANIFEST: &str = include_str!("../models/models.json");
 
-/// SHA-256 of every asset in the pinned `models-v1` release. Downloads and
-/// cache hits must match before use. Update this table whenever the Models
-/// workflow publishes new assets.
-const MODEL_SHA256: &[(&str, &str)] = &[
-    (
-        "ppocrv6_tiny_det.onnx",
-        "1130258b70c53bfd52c69cb330f4bb327387f6ae866715426696bda682c6d8bd",
-    ),
-    (
-        "ppocrv6_tiny_rec.onnx",
-        "63e9e23c26f77daf61ade813ad3b3b25283a4ddd229adfe227ff9ad48b68da75",
-    ),
-    (
-        "ppocrv6_small_det.onnx",
-        "e329e5ded07217ead4b2f7130dd64de51efb9582cf76fa2970e980dcaa4a03e1",
-    ),
-    (
-        "ppocrv6_small_rec.onnx",
-        "606468a6c4702e3e54ebef96bca85a5be0f83a48eadf89b28256f701693d0242",
-    ),
-    (
-        "ppocrv6_medium_det.onnx",
-        "ff6cc6b15f11ce78bc93d3e13e6d838e6b95d693b7eeec83a85bd525019abb9a",
-    ),
-    (
-        "ppocrv6_medium_rec.onnx",
-        "4078550da8485aaef1aac6fcb7078ff829150b3297b4ec0bee004127558ea887",
-    ),
-    (
-        "ppocrv6_tiny_det.xml",
-        "955b0a99a532e0a8170a225c82e0d561ae54b3ae39a6a2ef82f5f2cf54368634",
-    ),
-    (
-        "ppocrv6_tiny_det.bin",
-        "cedfa625a6e309b326edba0d23feab1b8b31db2550105dc5831a17c6dcf5f2a7",
-    ),
-    (
-        "ppocrv6_tiny_rec.xml",
-        "c8c3f054ede50eec439d72a1e414ffee2852b021089dfdd9de6ab14266070c5f",
-    ),
-    (
-        "ppocrv6_tiny_rec.bin",
-        "54d0579cf27669c97ed9c1766c04492a6481b5c6a76127c2b17aa5f6d7641b44",
-    ),
-    (
-        "ppocrv6_small_det.xml",
-        "0cd843e0f52a35e39b386bc28cdb59c8612e56ba362a4cacc611b269c57f2926",
-    ),
-    (
-        "ppocrv6_small_det.bin",
-        "08e7d5c883d85504372653fdf4fa6dc1c5a018c9713b674a2e7b4987861d32fd",
-    ),
-    (
-        "ppocrv6_small_rec.xml",
-        "cbf5b7578a05467a8c89581adf4f89c2d6775112ba6eed5dc46c18f78bdd3bc0",
-    ),
-    (
-        "ppocrv6_small_rec.bin",
-        "7c18f842f899a80cf538c04e60602e7e9c8ad3ba927262073fb714821003009d",
-    ),
-    (
-        "ppocrv6_medium_det.xml",
-        "24aa2206113584ca20eb6101d3d0f26386871bfae05dccff4d24355cf6cd4fb8",
-    ),
-    (
-        "ppocrv6_medium_det.bin",
-        "80c79fe16f6d2926011c6398374ba267115a13f428caafc371ac65ee8eed3184",
-    ),
-    (
-        "ppocrv6_medium_rec.xml",
-        "74dee59102d15ddb7cd19575fbc580d4b12c7efb64ed5b5ff36abfe2395b35bc",
-    ),
-    (
-        "ppocrv6_medium_rec.bin",
-        "d76bb3a0f4497a83af1e9180c9ed680f7c8df71353f40b4b72c361790f5804d7",
-    ),
-];
+/// The model manifest, parsed once. Assets map a release asset name to its
+/// lowercase-hex SHA-256; byte sizes are checked by the staging verifier.
+struct ModelManifest {
+    tag: String,
+    assets: std::collections::BTreeMap<String, String>,
+}
+
+fn manifest() -> &'static ModelManifest {
+    static MANIFEST: OnceLock<ModelManifest> = OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        let json: serde_json::Value =
+            serde_json::from_str(MODEL_MANIFEST).expect("models/models.json must be valid JSON");
+        let tag = json["tag"]
+            .as_str()
+            .expect("models/models.json needs a tag")
+            .to_owned();
+        let assets = json["assets"]
+            .as_object()
+            .expect("models/models.json needs an assets object")
+            .iter()
+            .map(|(name, asset)| {
+                let hash = asset["sha256"]
+                    .as_str()
+                    .expect("each manifest asset needs a sha256");
+                (name.clone(), hash.to_owned())
+            })
+            .collect();
+        ModelManifest { tag, assets }
+    })
+}
+
+/// Tag of the pinned model-weights release, from models/models.json.
+fn models_tag() -> &'static str {
+    &manifest().tag
+}
+
+/// All pinned digests, keyed by release asset name, from models/models.json.
+fn model_sha256() -> &'static std::collections::BTreeMap<String, String> {
+    &manifest().assets
+}
 
 /// Pinned digest for one release asset, or `None` for an unknown asset.
 fn expected_sha256(asset: &str) -> Option<&'static str> {
-    MODEL_SHA256
-        .iter()
-        .find(|(name, _)| *name == asset)
-        .map(|(_, hash)| *hash)
+    model_sha256().get(asset).map(String::as_str)
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
@@ -473,7 +436,7 @@ pub(crate) fn fetch_cached_with_hint(
     }
     std::fs::create_dir_all(cache_dir)
         .map_err(|e| PyRuntimeError::new_err(format!("cannot create cache dir: {e}")))?;
-    let url = format!("{}/{MODELS_TAG}/{asset}", release_base());
+    let url = format!("{}/{}/{}", release_base(), models_tag(), asset);
     let resp = download_agent().get(&url).call().map_err(|e| {
         PyRuntimeError::new_err(format!(
             "failed to download {size} model from {url}: {e}; {offline_hint}"
@@ -538,12 +501,53 @@ mod tests {
 
     #[test]
     fn model_checksums_are_complete_and_well_formed() {
-        assert_eq!(MODEL_SHA256.len(), 18);
-        for (asset, hash) in MODEL_SHA256 {
+        assert_eq!(model_sha256().len(), 18);
+        for (asset, hash) in model_sha256() {
             assert!(asset.starts_with("ppocrv6_"), "{asset}");
             assert_eq!(hash.len(), 64, "{asset}");
-            assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{asset}");
+            assert!(
+                hash.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{asset} hash is not lowercase hex"
+            );
             assert!(expected_sha256(asset).is_some(), "{asset}");
+        }
+    }
+
+    #[test]
+    fn manifest_is_the_single_source_of_truth() {
+        use std::collections::BTreeSet;
+
+        let json: serde_json::Value = serde_json::from_str(MODEL_MANIFEST).unwrap();
+        assert!(!models_tag().is_empty());
+        assert_eq!(models_tag(), json["tag"].as_str().unwrap());
+        assert_eq!(json["openvino_version"].as_str(), Some("2026.4.1"));
+        assert_eq!(json["publish_platform"].as_str(), Some("ubuntu-latest"));
+        let assets = json["assets"].as_object().unwrap();
+        assert_eq!(assets.len(), 18);
+        for asset in assets.keys() {
+            let metadata = assets.get(asset).unwrap();
+            assert!(metadata["sha256"].as_str().is_some(), "{asset}");
+            assert!(metadata["bytes"].as_u64().unwrap_or(0) > 0, "{asset}");
+        }
+        let unique: BTreeSet<_> = assets.keys().map(String::as_str).collect();
+        assert_eq!(unique.len(), assets.len());
+
+        // Every name resolved by det_asset/rec_asset and the IR helpers in
+        // engine.rs must be pinned. The helpers share this ppocrv6_{size}_{stage}
+        // naming, so generate the full runtime set here.
+        for size in ["tiny", "small", "medium"] {
+            for stage in ["det", "rec"] {
+                for extension in ["onnx", "xml", "bin"] {
+                    let asset = format!("ppocrv6_{size}_{stage}.{extension}");
+                    assert!(expected_sha256(&asset).is_some(), "missing {asset}");
+                }
+            }
+            #[cfg(feature = "ort-backend")]
+            {
+                assert!(expected_sha256(det_asset(size)).is_some());
+                assert!(expected_sha256(rec_asset(size)).is_some());
+            }
         }
     }
 
