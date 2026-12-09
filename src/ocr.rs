@@ -39,6 +39,64 @@ pub const DEFAULT_REC_BATCH: usize = 1;
 #[cfg(feature = "ort-backend")]
 pub const REC_BATCH_BUDGET: usize = 800;
 
+/// Resolve one model input/output name from the session's reported names.
+///
+/// The documented PP-OCR export uses `x` and `fetch_name_0`; a custom export
+/// with exactly one unambiguous name is accepted too. Anything else fails at
+/// construction with the observed names and the expected contract, instead of
+/// panicking on `outputs["fetch_name_0"]` at inference time.
+#[cfg(feature = "ort-backend")]
+pub(crate) fn select_io_name(names: &[&str], expected: &str, role: &str) -> Result<String, String> {
+    if names.contains(&expected) {
+        return Ok(expected.to_owned());
+    }
+    if names.len() == 1 && !names[0].is_empty() {
+        return Ok(names[0].to_owned());
+    }
+    let observed = names
+        .iter()
+        .map(|n| format!("'{n}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "custom model {role}: expected the PP-OCR contract name '{expected}' \
+         or exactly one unambiguous name, but the session reported [{observed}]; \
+         rename the tensor to '{expected}' or export a single {role}"
+    ))
+}
+
+/// Require the recognizer's batch dimension to match the crops in this run.
+///
+/// A custom export emitting a different batch would otherwise be silently
+/// decoded as its first plane; ORT batches `n` crops, OpenVINO uses singletons
+/// and passes `expected = 1`.
+pub(crate) fn check_rec_batch(shape0: i64, expected: usize) -> Result<(), String> {
+    if shape0 != expected as i64 {
+        return Err(format!(
+            "recognizer output batch is {shape0}, expected {expected}; \
+             the PP-OCR recognition contract requires shape [{expected}, T, C]"
+        ));
+    }
+    Ok(())
+}
+
+/// Require a non-empty detector probability map. A zero H or W makes the
+/// scanline flood fill divide by zero (`at / w`) or silently accept an empty
+/// map, so reject the shape before post-processing.
+pub(crate) fn check_det_spatial(h: i64, w: i64) -> Result<(), String> {
+    if h <= 0 {
+        return Err(format!(
+            "detector output height H is {h} in shape [1, 1, {h}, {w}]; expected H > 0"
+        ));
+    }
+    if w <= 0 {
+        return Err(format!(
+            "detector output width W is {w} in shape [1, 1, {h}, {w}]; expected W > 0"
+        ));
+    }
+    Ok(())
+}
+
 pub struct OcrResult {
     pub text: String,
     pub score: f32,
@@ -50,6 +108,9 @@ pub struct OcrResult {
 struct RecWorker {
     session: Session,
     input: Vec<f32>,
+    /// Names read from the session at construction, not hardcoded PP-OCR names.
+    in_name: String,
+    out_name: String,
 }
 
 #[cfg(feature = "ort-backend")]
@@ -57,6 +118,9 @@ pub struct Engine {
     det_model: String,
     rec_model: String,
     det: Session,
+    /// Tensor names resolved from the session at construction (C18).
+    det_in_name: String,
+    det_out_name: String,
     /// Pool of recognition sessions, run concurrently across batches so the many
     /// small rec matmuls keep all cores busy (a single session under-utilizes them).
     rec: Vec<RecWorker>,
@@ -144,6 +208,12 @@ impl Engine {
         // Spin only while Run is active. force_spinning_stop prevents idle
         // detector/recognizer threads stealing CPU from subsequent phases.
         let det = build(det_bytes, det_threads.max(1), det_spin, None)?;
+        let det_in_names: Vec<&str> = det.inputs().iter().map(|o| o.name()).collect();
+        let det_out_names: Vec<&str> = det.outputs().iter().map(|o| o.name()).collect();
+        let det_in_name =
+            select_io_name(&det_in_names, "x", "detector input").map_err(ort::Error::new)?;
+        let det_out_name = select_io_name(&det_out_names, "fetch_name_0", "detector output")
+            .map_err(ort::Error::new)?;
         // Pool of rec sessions; split the threads across them so concurrent
         // batches together saturate the cores. All pool sessions share one
         // prepacked-weights container so the packed weight buffers exist once,
@@ -171,13 +241,22 @@ impl Engine {
                     (start..(start + 4).min(count))
                         .into_par_iter()
                         .map(|_| {
+                            let session =
+                                build(rec_bytes, intra, rec_spin, prepack.then_some(&shared))?;
+                            let in_names: Vec<&str> =
+                                session.inputs().iter().map(|o| o.name()).collect();
+                            let out_names: Vec<&str> =
+                                session.outputs().iter().map(|o| o.name()).collect();
                             Ok(RecWorker {
-                                session: build(
-                                    rec_bytes,
-                                    intra,
-                                    rec_spin,
-                                    prepack.then_some(&shared),
-                                )?,
+                                in_name: select_io_name(&in_names, "x", "recognizer input")
+                                    .map_err(ort::Error::new)?,
+                                out_name: select_io_name(
+                                    &out_names,
+                                    "fetch_name_0",
+                                    "recognizer output",
+                                )
+                                .map_err(ort::Error::new)?,
+                                session,
                                 input: Vec::new(),
                             })
                         })
@@ -208,6 +287,8 @@ impl Engine {
             det_model: det_model.to_string(),
             rec_model: rec_model.to_string(),
             det,
+            det_in_name,
+            det_out_name,
             rec,
             wide_rec,
             wide_threads,
@@ -360,10 +441,21 @@ impl Engine {
         // post-process directly on the borrowed output tensor (the prob map is
         // several MB; no need to copy it out)
         let boxes = {
-            let outputs = self.det.run(ort::inputs!["x" => tensor])?;
-            let (shape, pred) = outputs["fetch_name_0"].try_extract_tensor::<f32>()?;
+            let outputs = self
+                .det
+                .run(ort::inputs![self.det_in_name.as_str() => tensor])?;
+            let (shape, pred) = outputs
+                .get(self.det_out_name.as_str())
+                .ok_or_else(|| {
+                    ort::Error::new(format!(
+                        "detector output '{}' missing from ORT results",
+                        self.det_out_name
+                    ))
+                })?
+                .try_extract_tensor::<f32>()?;
             check_det_dims(shape.len()).map_err(ort::Error::new)?;
             check_det_planes(shape[0], shape[1]).map_err(ort::Error::new)?;
+            check_det_spatial(shape[2], shape[3]).map_err(ort::Error::new)?;
             let (ph, pw) = (shape[2] as usize, shape[3] as usize);
             if dbg {
                 eprintln!(
@@ -479,14 +571,25 @@ fn rec_batch_run(
     let tensor = TensorRef::from_array_view(([n, 3, REC_H, img_w], data.as_slice()))?;
     // decode straight from the borrowed output tensor (logits are several MB
     // per batch; no need to copy them out)
-    let outputs = worker.session.run(ort::inputs!["x" => tensor])?;
-    let (shape, preds) = outputs["fetch_name_0"].try_extract_tensor::<f32>()?;
+    let outputs = worker
+        .session
+        .run(ort::inputs![worker.in_name.as_str() => tensor])?;
+    let (shape, preds) = outputs
+        .get(worker.out_name.as_str())
+        .ok_or_else(|| {
+            ort::Error::new(format!(
+                "recognizer output '{}' missing from ORT results",
+                worker.out_name
+            ))
+        })?
+        .try_extract_tensor::<f32>()?;
     if shape.len() < 3 {
         return Err(ort::Error::new(format!(
             "recognizer output has {} dims, expected 3",
             shape.len()
         )));
     }
+    check_rec_batch(shape[0], n).map_err(ort::Error::new)?;
     let (t, cls) = (shape[1] as usize, shape[2] as usize);
     let needed = n
         .checked_mul(t)
@@ -1082,6 +1185,7 @@ pub(crate) fn postprocess_det(
     params: DetParams,
 ) -> Result<Vec<[cv::Pt; 4]>, String> {
     let t = std::time::Instant::now();
+    check_det_spatial(ph as i64, pw as i64)?;
     if pred.len() < ph.saturating_mul(pw) {
         return Err(format!(
             "detector output tensor has {} values, expected at least {}",
@@ -1466,6 +1570,76 @@ mod tests {
         assert!(check_det_planes(1, 1).is_ok());
         assert!(check_det_planes(2, 1).is_err());
         assert!(check_det_planes(1, 3).is_err());
+    }
+
+    #[test]
+    fn rec_batch_dimension_must_match_crop_count() {
+        assert!(check_rec_batch(1, 1).is_ok());
+        assert!(check_rec_batch(4, 4).is_ok()); // ORT [n, T, C] path
+        let err = check_rec_batch(2, 1).unwrap_err();
+        assert!(err.contains("batch is 2"), "{err}");
+        assert!(err.contains("PP-OCR"), "{err}");
+        assert!(err.contains("[1, T, C]"), "{err}");
+        let err = check_rec_batch(1, 3).unwrap_err();
+        assert!(err.contains("expected 3"), "{err}");
+    }
+
+    #[test]
+    fn det_zero_spatial_dimension_is_rejected() {
+        // [1, 1, 10, 10] is valid; [1, 1, 10, 0] and [1, 1, 0, 10] are not.
+        assert!(check_det_spatial(10, 10).is_ok());
+        let err = check_det_spatial(10, 0).unwrap_err();
+        assert!(err.contains("width W is 0"), "{err}");
+        assert!(err.contains("shape [1, 1, 10, 0]"), "{err}");
+        let err = check_det_spatial(0, 10).unwrap_err();
+        assert!(err.contains("height H is 0"), "{err}");
+        assert!(err.contains("shape [1, 1, 0, 10]"), "{err}");
+
+        let img = ImageRgb {
+            w: 8,
+            h: 8,
+            data: vec![0; 8 * 8 * 3],
+        };
+        let params = DetParams {
+            box_thresh: 0.4,
+            det_thresh: 0.2,
+            det_unclip_ratio: 1.4,
+            det_max_candidates: 3000,
+            det_use_dilation: false,
+        };
+        // A zero width with non-empty backing data used to divide by zero in
+        // component_extrema (`at / w`); a zero height returned an empty map.
+        let err = postprocess_det(&img, &[1.0f32; 10], 0, 10, params).unwrap_err();
+        assert!(err.contains("width W is 0"), "{err}");
+        let err = postprocess_det(&img, &[], 10, 0, params).unwrap_err();
+        assert!(err.contains("height H is 0"), "{err}");
+        assert!(postprocess_det(&img, &[0.0f32; 100], 10, 10, params).is_ok());
+    }
+
+    #[cfg(feature = "ort-backend")]
+    #[test]
+    fn io_name_prefers_contract_or_single_unambiguous_name() {
+        assert_eq!(select_io_name(&["x"], "x", "detector input").unwrap(), "x");
+        assert_eq!(
+            select_io_name(&["renamed_x"], "x", "detector input").unwrap(),
+            "renamed_x"
+        );
+        assert_eq!(
+            select_io_name(
+                &["unused", "fetch_name_0"],
+                "fetch_name_0",
+                "recognizer output"
+            )
+            .unwrap(),
+            "fetch_name_0"
+        );
+        let err =
+            select_io_name(&["out_a", "out_b"], "fetch_name_0", "recognizer output").unwrap_err();
+        assert!(err.contains("fetch_name_0"), "{err}");
+        assert!(err.contains("out_a") && err.contains("out_b"), "{err}");
+        let err = select_io_name(&[], "x", "detector input").unwrap_err();
+        assert!(err.contains("expected the PP-OCR contract"), "{err}");
+        assert!(select_io_name(&[""], "x", "detector input").is_err());
     }
 
     #[test]
