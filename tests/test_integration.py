@@ -26,9 +26,10 @@ from PIL import Image, ImageDraw
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = os.path.join(HERE, "fixtures", "document.png")  # two-pane UI screenshot
 MODELS_DIR = os.path.abspath(os.path.join(HERE, "..", "models"))
-# Release tag the runtime downloads weights from; keep in sync with MODELS_TAG
-# in src/lib.rs (the weight release is shared by every library version).
-MODELS_TAG = "models-v1"
+# Release tag the runtime downloads weights from. models/models.json is the
+# single source of truth shared with the Models workflow and the verifier.
+with open(os.path.join(HERE, "..", "models", "models.json"), encoding="utf-8") as _f:
+    MODELS_TAG = json.load(_f)["tag"]
 
 # Wheels ship exactly one backend: "ort" (default) or "ov" (readrs-openvino).
 # Older builds predate the module attribute and always include ORT.

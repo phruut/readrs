@@ -1,0 +1,79 @@
+{
+  "tag": "models-v1",
+  "openvino_version": "2026.4.1",
+  "publish_platform": "ubuntu-latest",
+  "assets": {
+    "ppocrv6_tiny_det.onnx": {
+      "sha256": "1130258b70c53bfd52c69cb330f4bb327387f6ae866715426696bda682c6d8bd",
+      "bytes": 1829618
+    },
+    "ppocrv6_tiny_rec.onnx": {
+      "sha256": "63e9e23c26f77daf61ade813ad3b3b25283a4ddd229adfe227ff9ad48b68da75",
+      "bytes": 4462498
+    },
+    "ppocrv6_small_det.onnx": {
+      "sha256": "e329e5ded07217ead4b2f7130dd64de51efb9582cf76fa2970e980dcaa4a03e1",
+      "bytes": 9929594
+    },
+    "ppocrv6_small_rec.onnx": {
+      "sha256": "606468a6c4702e3e54ebef96bca85a5be0f83a48eadf89b28256f701693d0242",
+      "bytes": 21160007
+    },
+    "ppocrv6_medium_det.onnx": {
+      "sha256": "ff6cc6b15f11ce78bc93d3e13e6d838e6b95d693b7eeec83a85bd525019abb9a",
+      "bytes": 62119542
+    },
+    "ppocrv6_medium_rec.onnx": {
+      "sha256": "4078550da8485aaef1aac6fcb7078ff829150b3297b4ec0bee004127558ea887",
+      "bytes": 76555610
+    },
+    "ppocrv6_tiny_det.xml": {
+      "sha256": "955b0a99a532e0a8170a225c82e0d561ae54b3ae39a6a2ef82f5f2cf54368634",
+      "bytes": 347708
+    },
+    "ppocrv6_tiny_det.bin": {
+      "sha256": "cedfa625a6e309b326edba0d23feab1b8b31db2550105dc5831a17c6dcf5f2a7",
+      "bytes": 856884
+    },
+    "ppocrv6_tiny_rec.xml": {
+      "sha256": "c8c3f054ede50eec439d72a1e414ffee2852b021089dfdd9de6ab14266070c5f",
+      "bytes": 157315
+    },
+    "ppocrv6_tiny_rec.bin": {
+      "sha256": "54d0579cf27669c97ed9c1766c04492a6481b5c6a76127c2b17aa5f6d7641b44",
+      "bytes": 2207314
+    },
+    "ppocrv6_small_det.xml": {
+      "sha256": "0cd843e0f52a35e39b386bc28cdb59c8612e56ba362a4cacc611b269c57f2926",
+      "bytes": 347789
+    },
+    "ppocrv6_small_det.bin": {
+      "sha256": "08e7d5c883d85504372653fdf4fa6dc1c5a018c9713b674a2e7b4987861d32fd",
+      "bytes": 4906782
+    },
+    "ppocrv6_small_rec.xml": {
+      "sha256": "cbf5b7578a05467a8c89581adf4f89c2d6775112ba6eed5dc46c18f78bdd3bc0",
+      "bytes": 313229
+    },
+    "ppocrv6_small_rec.bin": {
+      "sha256": "7c18f842f899a80cf538c04e60602e7e9c8ad3ba927262073fb714821003009d",
+      "bytes": 10533418
+    },
+    "ppocrv6_medium_det.xml": {
+      "sha256": "24aa2206113584ca20eb6101d3d0f26386871bfae05dccff4d24355cf6cd4fb8",
+      "bytes": 463358
+    },
+    "ppocrv6_medium_det.bin": {
+      "sha256": "80c79fe16f6d2926011c6398374ba267115a13f428caafc371ac65ee8eed3184",
+      "bytes": 31348042
+    },
+    "ppocrv6_medium_rec.xml": {
+      "sha256": "74dee59102d15ddb7cd19575fbc580d4b12c7efb64ed5b5ff36abfe2395b35bc",
+      "bytes": 334494
+    },
+    "ppocrv6_medium_rec.bin": {
+      "sha256": "d76bb3a0f4497a83af1e9180c9ed680f7c8df71353f40b4b72c361790f5804d7",
+      "bytes": 38227178
+    }
+  }
+}

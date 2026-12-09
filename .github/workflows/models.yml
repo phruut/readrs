@@ -1,12 +1,16 @@
 name: Models
 
 # Manual publisher for the shared model-weights release. The runtime fetches
-# assets from `releases/download/{MODELS_TAG}/...` (see MODELS_TAG in
-# src/lib.rs), so this release is created once and reused by every library
-# version; version tags published by CI carry wheels only. Re-run this
-# whenever models/ or the staged asset set changes. After publishing changed
-# assets, update MODEL_SHA256 in src/lib.rs; the runtime verifies every
-# download against that table.
+# assets from `releases/download/{tag}/...`; models/models.json is the single
+# source of truth for the tag, OpenVINO version, publish platform and every
+# asset hash/size, read by this workflow, the runtime and the tests.
+#
+# The published model release is immutable: never replace an asset in place.
+# For any weight change, mint a new tag (models-v2, then models-v3, ...),
+# update the tag and all 18 asset hashes/sizes in models/models.json in the
+# same commit, publish from ubuntu-latest with the pinned OpenVINO version,
+# then release wheels carrying that manifest. Version releases from CI carry
+# wheels only. Re-run this after models/ or the manifest changes.
 on:
   workflow_dispatch:
 
@@ -20,64 +24,68 @@ concurrency:
 permissions:
   contents: write
 
-env:
-  # Must match OV_VERSION in CI.yml: the IR weights and the OV wheels' vendored
-  # runtime come from ONE OpenVINO version, so fetched numerics match CI.
-  OV_VERSION: "2026.4.1"
-
 jobs:
   publish:
     name: Upload model weights
+    # Must match publish_platform in models/models.json (checked below).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
-      - name: Resolve the models tag from src/lib.rs
-        id: tag
+      - name: Resolve model release settings from models/models.json
+        id: model_release
         run: |
-          tag=$(sed -n 's/.*const MODELS_TAG.*"\([^"]*\)".*/\1/p' src/lib.rs)
-          if [ -z "$tag" ]; then
-            echo "::error::could not read MODELS_TAG from src/lib.rs"
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "publishing weights to $tag"
-      - name: Stage assets (names must match the runtime download URL)
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import platform
+
+          with open("models/models.json", encoding="utf-8") as f:
+              manifest = json.load(f)
+          tag = manifest["tag"]
+          if not tag:
+              raise SystemExit("::error::models/models.json has an empty tag")
+          if manifest["publish_platform"] != "ubuntu-latest" or platform.system() != "Linux":
+              raise SystemExit(
+                  "::error::models must be published from %s (runner is %s)"
+                  % (manifest["publish_platform"], platform.system())
+              )
+          print("tag=%s" % tag)
+          print("ov_version=%s" % manifest["openvino_version"])
+          PY
+      - name: Stage assets (names come from models/models.json)
         run: |
-          cp models/tiny/det.onnx ppocrv6_tiny_det.onnx
-          cp models/tiny/rec.onnx ppocrv6_tiny_rec.onnx
-          cp models/small/det.onnx ppocrv6_small_det.onnx
-          cp models/small/rec.onnx ppocrv6_small_rec.onnx
-          cp models/medium/det.onnx ppocrv6_medium_det.onnx
-          cp models/medium/rec.onnx ppocrv6_medium_rec.onnx
-          python -m pip install "openvino==${{ env.OV_VERSION }}"
-          python scripts/convert_ir.py . tiny small medium --flat
-          ls -la ppocrv6_*
-      - uses: softprops/action-gh-release@v3
+          mkdir -p staged
+          python - <<'PY'
+          import json
+          import shutil
+          from pathlib import Path
+
+          with open("models/models.json", encoding="utf-8") as f:
+              assets = json.load(f)["assets"]
+          for name in assets:
+              if not name.endswith(".onnx"):
+                  continue
+              _, size, stage = name.removesuffix(".onnx").split("_")
+              shutil.copy(Path("models") / size / (stage + ".onnx"), Path("staged") / name)
+              print("staged", name)
+          PY
+          python -m pip install "openvino==${{ steps.model_release.outputs.ov_version }}"
+          python scripts/convert_ir.py staged tiny small medium --flat
+          ls -la staged
+      - name: Verify every staged asset against models/models.json
+        run: python scripts/verify_model_manifest.py staged
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: Model weights (${{ steps.tag.outputs.tag }})
+          tag_name: ${{ steps.model_release.outputs.tag }}
+          name: Model weights (${{ steps.model_release.outputs.tag }})
+          # Glob over the verified staging directory keeps the upload list in
+          # sync with the manifest; no hardcoded asset list to drift.
+          working_directory: staged
+          fail_on_unmatched_files: true
+          files: |
+            ppocrv6_*
           # Weights are not a software release: keep the "Latest" badge on the
           # version releases. Asset download URLs are unaffected.
           prerelease: true
-          files: |
-            ppocrv6_tiny_det.onnx
-            ppocrv6_tiny_rec.onnx
-            ppocrv6_small_det.onnx
-            ppocrv6_small_rec.onnx
-            ppocrv6_medium_det.onnx
-            ppocrv6_medium_rec.onnx
-            ppocrv6_tiny_det.xml
-            ppocrv6_tiny_det.bin
-            ppocrv6_tiny_rec.xml
-            ppocrv6_tiny_rec.bin
-            ppocrv6_small_det.xml
-            ppocrv6_small_det.bin
-            ppocrv6_small_rec.xml
-            ppocrv6_small_rec.bin
-            ppocrv6_medium_det.xml
-            ppocrv6_medium_det.bin
-            ppocrv6_medium_rec.xml
-            ppocrv6_medium_rec.bin
