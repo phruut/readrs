@@ -10,7 +10,7 @@ repository = "https://github.com/phruut/readrs"
 # download from the GitHub release. Build with `--features bundled-tiny`,
 # `bundled-small`, `bundled-medium`, or `bundled-all` for self-contained wheels
 # from a git clone; the release source archive leaves out the `.onnx` weights.
-include = ["/src/**/*", "/models/**/char_dict.json", "/build.rs", "/build-support/**/*.rs", "/README.md", "/docs/**/*.md", "/benchmarks/**/*.py", "/benchmarks/results/*.jsonl", "/benchmarks/results/*.log", "/pyproject.toml", "/python/**/*.py", "/LICENSE"]
+include = ["/src/**/*", "/models/**/char_dict.json", "/models/models.json", "/build.rs", "/build-support/**/*.rs", "/README.md", "/docs/**/*.md", "/benchmarks/**/*.py", "/benchmarks/results/*.jsonl", "/benchmarks/results/*.log", "/pyproject.toml", "/python/**/*.py", "/LICENSE", "/THIRD_PARTY_LICENSES.md", "/licenses/*.txt", "/tests/fixtures/document.png", "/tests/fixtures/labels.png", "/tests/fixtures/long-line.png"]
 
 [lib]
 name = "readrs"
