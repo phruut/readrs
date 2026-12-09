@@ -198,7 +198,7 @@ fn local_model_bytes(
         );
         return Ok(None);
     }
-    if !plausible_weights(filename, &bytes) {
+    if !local_plausible_weights(filename, &bytes) {
         return Err(PyRuntimeError::new_err(format!(
             "local weights {} ({} bytes) have the wrong magic or are truncated; \
              replace the file or remove it to use bundled/cached weights",
@@ -385,6 +385,19 @@ fn min_weights_bytes(filename: &str) -> usize {
     }
 }
 
+/// Local weights use the documented 1024-byte placeholder floor rather than
+/// the cache/download floor: a small but valid custom model must load.
+#[cfg(feature = "ort-backend")]
+fn local_plausible_weights(filename: &str, bytes: &[u8]) -> bool {
+    match std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
+        Some("onnx") => bytes.first() == Some(&0x08),
+        _ => true,
+    }
+}
+
 /// Whether bytes could be real weights: above the per-format floor, and with a
 /// format magic where one exists. Truncated or garbage files fail so a cache
 /// entry can never be trusted just for being large.
@@ -558,6 +571,16 @@ mod tests {
         assert!(!plausible_weights("det.xml", b"<?xml version=\"1.0\"?>"));
         assert!(plausible_weights("det.bin", &vec![7u8; 256 * 1024]));
         assert!(!plausible_weights("det.bin", &vec![7u8; 1024]));
+    }
+
+    #[cfg(feature = "ort-backend")]
+    #[test]
+    fn local_weights_accept_small_valid_custom_models() {
+        let mut small = vec![0u8; 2048];
+        small[0] = 0x08;
+        assert!(local_plausible_weights("det.onnx", &small));
+        assert!(!local_plausible_weights("det.onnx", &vec![0u8; 2048]));
+        assert!(local_plausible_weights("det.onnx", &vec![0x08u8; 1025]));
     }
 
     #[test]

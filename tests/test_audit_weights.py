@@ -137,6 +137,7 @@ def test_chunked_oversize_stops_at_cap(tmp_path, monkeypatch):
         server.server_close()
 
 
+@requires_ort
 def test_valid_tiny_asset_still_downloads(tmp_path, monkeypatch):
     """A tiny asset below the cap is still accepted and cached."""
     if not all((MODELS / name).is_file() for name in ("det.onnx", "rec.onnx")):
