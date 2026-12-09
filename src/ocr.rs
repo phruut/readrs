@@ -215,15 +215,11 @@ impl Engine {
             approximate_gelu,
             det_spin,
             rec_spin,
-            // provisional; `new_engine` always overwrites it via
-            // `set_input_limits` with the resolved, validated value
+            // provisional; `new_engine` overwrites both via `set_input_limits`
+            // with the values it resolves and validates once
             rec_min_width: 320,
             rec_budget: crate::engine::env_usize("REC_BUDGET").unwrap_or(REC_BATCH_BUDGET),
-            det_min_side: std::env::var("OCR_DET_MIN_SIDE")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|&v| v >= 0)
-                .unwrap_or(LIMIT_SIDE_LEN),
+            det_min_side: LIMIT_SIDE_LEN,
             det_input: Vec::new(),
             det_threads,
             rec_threads: per,
@@ -343,7 +339,7 @@ impl Engine {
     }
 
     fn detect_boxes(&mut self, img: &ImageRgb) -> ort::Result<Vec<[cv::Pt; 4]>> {
-        let dbg = std::env::var("OCR_DEBUG").is_ok();
+        let dbg = crate::engine::debug_enabled();
         let t0 = std::time::Instant::now();
         // ---------- detection ----------
         let (rw, rh) = prepare_det_input(
@@ -399,7 +395,7 @@ impl Engine {
         if crops.is_empty() {
             return Ok(Vec::new());
         }
-        let dbg = std::env::var("OCR_DEBUG").is_ok();
+        let dbg = crate::engine::debug_enabled();
         let t3 = std::time::Instant::now();
         let min_width = self.rec_min_width;
         let rec_widths: Vec<usize> = crops
@@ -449,7 +445,7 @@ fn rec_batch_run(
     chars: &[String],
     min_width: usize,
 ) -> ort::Result<Vec<(String, f32)>> {
-    let dbg = std::env::var("OCR_DEBUG").is_ok();
+    let dbg = crate::engine::debug_enabled();
     let tp = std::time::Instant::now();
     let img_w = idxs
         .iter()
@@ -1025,7 +1021,7 @@ pub(crate) fn prepare_det_input(
     det_min_side: i64,
     input: &mut Vec<f32>,
 ) -> (usize, usize) {
-    let dbg = std::env::var("OCR_DEBUG").is_ok();
+    let dbg = crate::engine::debug_enabled();
     let t = std::time::Instant::now();
     let (rw, rh) = det_resize_dims_with_min(img.w, img.h, det_max_side, det_min_side);
     input.resize(3 * rw * rh, 0.0);
@@ -1106,7 +1102,7 @@ pub(crate) fn postprocess_det(
         params.det_use_dilation,
     );
     let boxes = sort_boxes(boxes);
-    if std::env::var("OCR_DEBUG").is_ok() {
+    if crate::engine::debug_enabled() {
         eprintln!(
             "[dbg] db_postprocess ({} boxes): {:.3}s",
             boxes.len(),
@@ -1122,7 +1118,7 @@ pub(crate) fn crop_boxes(
     boxes: &[[cv::Pt; 4]],
 ) -> (Vec<ImageRgb>, Vec<[cv::Pt; 4]>) {
     use rayon::prelude::*;
-    let dbg = std::env::var("OCR_DEBUG").is_ok();
+    let dbg = crate::engine::debug_enabled();
     let t = std::time::Instant::now();
     let cropped: Vec<Option<(ImageRgb, [cv::Pt; 4])>> = boxes
         .par_iter()

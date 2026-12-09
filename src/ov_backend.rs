@@ -337,14 +337,10 @@ impl OvEngine {
             _det_compiled: det_compiled,
             _rec_compiled: rec_compiled,
             workers,
-            // provisional; `new_engine` always overwrites it via
-            // `set_input_limits` with the resolved, validated value
+            // provisional; `new_engine` overwrites both via `set_input_limits`
+            // with the values it resolves and validates once
             rec_min_width: 320,
-            det_min_side: std::env::var("OCR_DET_MIN_SIDE")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|&v| v >= 0)
-                .unwrap_or(LIMIT_SIDE_LEN),
+            det_min_side: LIMIT_SIDE_LEN,
             det_threads,
             rec_threads: per,
             threads,
@@ -459,7 +455,7 @@ impl OvEngine {
     }
 
     fn detect_boxes(&mut self, img: &ImageRgb) -> Result<Vec<[cv::Pt; 4]>, String> {
-        let dbg = std::env::var("OCR_DEBUG").is_ok();
+        let dbg = crate::engine::debug_enabled();
         let t0 = std::time::Instant::now();
         let (rw, rh) = prepare_det_input(
             img,
@@ -531,7 +527,7 @@ impl OvEngine {
         if crops.is_empty() {
             return Ok(Vec::new());
         }
-        let dbg = std::env::var("OCR_DEBUG").is_ok();
+        let dbg = crate::engine::debug_enabled();
         let t3 = std::time::Instant::now();
         let min_width = self.rec_min_width;
         let rec_widths: Vec<usize> = crops
@@ -571,7 +567,7 @@ fn rec_single_run(
     w: usize,
     chars: &[String],
 ) -> Result<(String, f32), String> {
-    let dbg = std::env::var("OCR_DEBUG").is_ok();
+    let dbg = crate::engine::debug_enabled();
     let tp = std::time::Instant::now();
     let bucket = rec_bucket(w);
     let bi = rec_bucket_idx(w);

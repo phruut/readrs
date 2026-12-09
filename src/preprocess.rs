@@ -140,7 +140,7 @@ pub fn preprocess(img: ImageRgb, o: &PreOpts) -> (ImageRgb, Transform) {
         return (img, transform);
     }
 
-    let dbg = std::env::var("OCR_DEBUG").is_ok();
+    let dbg = crate::engine::debug_enabled();
     // 2..4 operate on grayscale
     let (w, h) = (img.w, img.h);
     let mut gray = rgb_to_gray(&img.data, w, h);
@@ -525,7 +525,7 @@ fn skew_angle(gray: &[u8], w: usize, h: usize) -> Option<f32> {
     } else {
         near.iter().sum::<f32>() / near.len() as f32
     };
-    if std::env::var("OCR_DEBUG").is_ok() {
+    if crate::engine::debug_enabled() {
         eprintln!(
             "[dbg] deskew detected angle = {angle:.2}° (from {} lines)",
             devs.len()
