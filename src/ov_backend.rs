@@ -32,10 +32,10 @@
 
 use crate::cv;
 use crate::ocr::{
-    check_det_dims, check_det_planes, crop_boxes, crop_geometry, ctc_decode, filter_results,
-    plan_rec_batches, postprocess_det, prepare_det_input, quad_to_box4, rec_width,
-    resize_to_tensor, run_rec_jobs, split_page_results, stack_pages, DetParams, ImageRgb,
-    OcrResult, LIMIT_SIDE_LEN, MAX_SIDE_LIMIT, REC_H,
+    check_det_dims, check_det_planes, check_det_spatial, check_rec_batch, crop_boxes,
+    crop_geometry, ctc_decode, filter_results, plan_rec_batches, postprocess_det,
+    prepare_det_input, quad_to_box4, rec_width, resize_to_tensor, run_rec_jobs, split_page_results,
+    stack_pages, DetParams, ImageRgb, OcrResult, LIMIT_SIDE_LEN, MAX_SIDE_LIMIT, REC_H,
 };
 use openvino::{
     CompiledModel, Core, DeviceType, ElementType, InferRequest, PartialShape, Shape, Tensor,
@@ -485,6 +485,7 @@ impl OvEngine {
         let dims = dims.get_dimensions();
         check_det_dims(dims.len())?;
         check_det_planes(dims[0], dims[1])?;
+        check_det_spatial(dims[2], dims[3])?;
         let (ph, pw) = (dims[2] as usize, dims[3] as usize);
         if dbg {
             eprintln!("[dbg]   det OV infer: {:.3}s", tinf.elapsed().as_secs_f64());
@@ -597,6 +598,9 @@ fn rec_single_run(
             dims.len()
         ));
     }
+    // OpenVINO compiles singleton batches only; a batch > 1 would be decoded
+    // as the first plane by CTC.
+    check_rec_batch(dims[0], 1)?;
     let (t, cls) = (dims[1] as usize, dims[2] as usize);
     let infer_s = ti.elapsed().as_secs_f64();
     let tc = std::time::Instant::now();
