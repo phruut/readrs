@@ -86,7 +86,6 @@ fn model_sha256() -> &'static std::collections::BTreeMap<String, String> {
     &manifest().assets
 }
 
-
 /// Pinned digest for one release asset, or `None` for an unknown asset.
 fn expected_sha256(asset: &str) -> Option<&'static str> {
     model_sha256().get(asset).map(String::as_str)
