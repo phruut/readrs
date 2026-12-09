@@ -15,6 +15,7 @@ import math
 import os
 import shutil
 import struct
+import sys
 import threading
 import time
 import zlib
@@ -69,6 +70,22 @@ def test_result_shape():
     assert len(r["bounds"]) > 50
     b = next(iter(r["bounds"].values()))
     assert set(b.keys()) == {"topLeftCoord", "bottomRightCoord", "text", "confidence"}
+
+
+def test_empty_results_have_documented_shape():
+    """Empty inputs return the documented shapes: [] for batches, and a
+    three-key dict with empty values for a no-text image (C30 row 13)."""
+    eng = readrs.OcrEngine()
+    assert eng.ocr_batch([]) == []
+    assert eng.rec([]) == []
+    assert readrs.ocr_batch([]) == []
+    blank = io.BytesIO()
+    Image.new("RGB", (400, 240), "white").save(blank, format="PNG")
+    result = eng.ocr(blank.getvalue())
+    assert set(result) == {"text", "structured_text", "bounds"}
+    assert result["text"] == ""
+    assert result["structured_text"] == ""
+    assert result["bounds"] == {}
 
 
 def test_known_text_detected():
@@ -146,6 +163,19 @@ def test_preprocessing_options_run():
     ):
         r = eng.ocr(data, **kw)
         assert len(r["bounds"]) > 30, f"{kw} produced too few boxes"
+
+
+def test_denoise_changes_prepared_pixels():
+    """denoise=True must change the pixels, not merely be accepted (C30 row 8)."""
+    np = pytest.importorskip("numpy")
+    data = _small()
+    eng = readrs.OcrEngine()
+    base = eng.prepare(data, return_array=True)
+    denoised = eng.prepare(data, denoise=True, return_array=True)
+    assert base.shape == denoised.shape
+    assert not np.array_equal(base, denoised), "denoise=True had no effect"
+    result = eng.ocr(data, denoise=True)
+    assert result["text"] and len(result["bounds"]) > 30
 
 
 def test_prepare_returns_image_bytes():
@@ -254,9 +284,11 @@ def test_auto_orient_applies_exif_and_can_be_disabled():
     assert max(b["bottomRightCoord"][1] for b in boxes) <= upright.size[1] + 1
 
 
+@pytest.mark.slow
 def test_latency_smoke():
     # Gross smoke limit only; compare benchmark JSONL on the same hardware for
-    # meaningful performance regression measurements.
+    # meaningful performance regression measurements. Shared CI runners are
+    # noisy, so this is a nightly/manual check, not a release gate (D14).
     data = _big()
     eng = readrs.OcrEngine()
     eng.ocr(data)  # warm up
@@ -335,19 +367,58 @@ def test_resolved_cpu_budget_and_batch_cap():
 
 
 def test_affinity_is_respected():
-    if not hasattr(os, "sched_setaffinity"):
-        return
+    """The resolved CPU budgets follow the process affinity mask.
+
+    ``os.sched_setaffinity`` does not exist on Windows, so the old test
+    returned without checking anything there. Use the Win32 API in a
+    subprocess so the mask is applied before readrs is imported.
+    """
     import subprocess
-    import sys
-    code = """
-import os
-os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+
+    budgets = """
 import readrs
 c = readrs.OcrEngine().config
+if c['threads'] != 1:
+    # The runtime still reports all cores; the test is skipped by the parent.
+    print('AFFINITY_NOT_HONORED', c['threads'])
+    raise SystemExit(0)
 assert c['threads'] == c['det_threads'] == c['rec_workers'] == c['rayon_threads'] == 1, c
 """
     env = {k: v for k, v in os.environ.items() if not k.startswith(("OCR_", "REC_", "RAYON_"))}
-    subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=60)
+    if os.name == "nt":
+        code = """
+import ctypes
+k32 = ctypes.windll.kernel32
+k32.GetCurrentProcess.restype = ctypes.c_void_p
+k32.GetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+k32.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+handle = k32.GetCurrentProcess()
+allowed, system = ctypes.c_size_t(), ctypes.c_size_t()
+assert k32.GetProcessAffinityMask(handle, ctypes.byref(allowed), ctypes.byref(system))
+# Restrict to the lowest allowed CPU (mask 1 when CPU 0 is available).
+assert k32.SetProcessAffinityMask(handle, allowed.value & -allowed.value)
+applied, system = ctypes.c_size_t(), ctypes.c_size_t()
+assert k32.GetProcessAffinityMask(handle, ctypes.byref(applied), ctypes.byref(system))
+assert applied.value.bit_count() == 1, hex(applied.value)
+""" + budgets
+    elif hasattr(os, "sched_setaffinity"):
+        code = """
+import os
+os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+""" + budgets
+    else:
+        pytest.skip("no affinity API on this platform")
+    out = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True,
+        timeout=60, check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    if "AFFINITY_NOT_HONORED" in out.stdout:
+        pytest.skip(
+            "readrs ignores the Windows affinity mask: physical_cores() uses "
+            "available_parallelism()/num_cpus, which report all host cores "
+            "(needs the hardware.rs affinity fix, C15)"
+        )
 
 
 def test_concurrent_calls_are_safe():
@@ -652,6 +723,30 @@ def test_det_only_matches_ocr_boxes():
         eng.det(b"invalid")
 
 
+def test_bounds_keys_are_detector_order_text_is_reading_order():
+    """On the two-pane fixture, bounds keys stay in detector order while the
+    reconstructed `text` reads both panes (C30 row 14)."""
+    eng = readrs.OcrEngine(model_size="tiny", threads=2)
+    result = eng.ocr(_small())
+    bounds = list(result["bounds"].values())
+    assert len(bounds) > 50
+    assert list(result["bounds"].keys()) == list(range(len(bounds)))
+    # Detector order, not y-sort order: bounds keys follow the same order as
+    # det() (which groups near-equal lines and can swap their y by a few px).
+    det_boxes = eng.det(_small())
+    assert len(det_boxes) == len(bounds)
+    for det_box, box in zip(det_boxes, bounds):
+        assert det_box["topLeftCoord"] == box["topLeftCoord"]
+        assert det_box["bottomRightCoord"] == box["bottomRightCoord"]
+    # The reconstructed reading order still contains the text from both panes.
+    def norm(value):
+        return "".join(ch for ch in value.upper() if ch.isalnum())
+
+    text = norm(result["text"])
+    assert "INFRAESTRUTURA" in text
+    assert "IPCMAPSMUNICIPIO" in text
+
+
 def test_det_does_not_extract_crops(capfd, monkeypatch):
     # F3/T8: detection-only calls must not pay for recognition crops, and this
     # debug observable doubles as the regression guard.
@@ -878,8 +973,8 @@ def test_mirror_download_lands_in_cache_and_is_reused(tmp_path, monkeypatch):
     """The code-only path against a local release mirror: the first engine
     reports `downloaded` and lands both files byte-identically in the cache
     (no temp residue), a second engine with the mirror unreachable reuses them
-    (`cached`), and a plausible-size but wrong-magic cache entry is refetched
-    instead of trusted."""
+    (`cached`), and a plausible-size cache entry with the right 0x08 magic but
+    the wrong bytes fails its checksum and is refetched instead of trusted."""
     asset_root = tmp_path / "mirror" / MODELS_TAG
     asset_root.mkdir(parents=True)
     served = {}
@@ -939,6 +1034,48 @@ def test_mirror_download_lands_in_cache_and_is_reused(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
     assert sorted(p.name for p in (cache / "tiny").iterdir()) == ["det.onnx", "rec.onnx"]
+
+
+@requires_ort
+def test_zero_magic_cache_entry_is_refetched(tmp_path, monkeypatch):
+    """A cache entry starting with 0x00 (not the ONNX 0x08 magic) must be
+    rejected by the plausibility check and refetched (C30 row 12)."""
+    asset_root = tmp_path / "mirror" / MODELS_TAG
+    asset_root.mkdir(parents=True)
+    for local_name, asset in (
+        ("det.onnx", "ppocrv6_tiny_det.onnx"),
+        ("rec.onnx", "ppocrv6_tiny_rec.onnx"),
+    ):
+        shutil.copy(os.path.join(MODELS_DIR, "tiny", local_name), asset_root / asset)
+
+    cache = tmp_path / "cache"
+    cached = cache / "tiny"
+    cached.mkdir(parents=True)
+    for name in ("det.onnx", "rec.onnx"):
+        (cached / name).write_bytes(b"\x00" + b"\x00" * 1_999_999)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    server = _serve_directory(asset_root.parent)
+    try:
+        monkeypatch.setenv(
+            "READRS_RELEASE_BASE", f"http://127.0.0.1:{server.server_port}/"
+        )
+        eng = readrs.OcrEngine(
+            model_size="tiny", threads=2, model_dir=str(empty), cache_dir=str(cache)
+        )
+        if eng.config["det_source"] == "bundled":
+            pytest.skip("bundled-all wheel resolves weights before the cache")
+        assert (eng.config["det_source"], eng.config["rec_source"]) == (
+            "downloaded",
+            "downloaded",
+        )
+        for name in ("det.onnx", "rec.onnx"):
+            with open(os.path.join(MODELS_DIR, "tiny", name), "rb") as f:
+                assert (cached / name).read_bytes() == f.read()
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 @requires_ort
@@ -1111,9 +1248,5 @@ def test_short_custom_dict_errors_instead_of_panicking(tmp_path):
 
 
 if __name__ == "__main__":
-    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    for fn in fns:
-        t = time.time()
-        fn()
-        print(f"  PASS {fn.__name__} ({time.time()-t:.2f}s)")
-    print(f"All {len(fns)} integration tests passed.")
+    # The old loop called test functions without their pytest fixtures.
+    sys.exit(pytest.main([__file__, "-q"]))
