@@ -45,12 +45,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # Includes tests/build_support.rs, which compiles the build script's
       # Mach-O rewrite/strip helpers from build-support/ (audit T3).
       - run: cargo test --release --locked
@@ -67,13 +67,13 @@ jobs:
   # Keeps Cargo.toml and pyproject.toml in sync on PRs, and on tags checks the
   # tag matches the manifest version: the release job attaches wheels under that
   # version tag, so a mismatched tag would publish mislabeled wheels. Model
-  # weights live in their own pinned release (see MODELS_TAG in src/lib.rs).
+  # weights live in their own pinned release (see models/models.json).
   version-check:
     name: Manifest versions agree
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Check Cargo.toml, pyproject.toml and (on tags) the git tag
         run: |
           cargo_version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
@@ -98,14 +98,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --check
       - run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: python -m pip install "ruff==0.16.3"
@@ -130,12 +130,12 @@ jobs:
             runner: ubuntu-24.04-arm
             manylinux: "2_28"
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
       - name: Build wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
           args: --release --locked --out dist
@@ -163,7 +163,7 @@ jobs:
             exit 1
           fi
           cat wheel-tests.log
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-linux-${{ matrix.target }}
           path: dist
@@ -180,8 +180,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
       # Host pip packages are for IR conversion + wheel tests only. The wheel
@@ -199,7 +199,7 @@ jobs:
             exit 1
           fi
       - name: Build OV wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: x86_64
           # --no-default-features: this wheel ships OpenVINO only; the default
@@ -263,7 +263,7 @@ jobs:
             exit 1
           fi
           cat wheel-tests.log
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-ov-linux-x86_64
           path: dist
@@ -274,14 +274,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: python -m pip install "openvino==${{ env.OV_VERSION }}" libclang
       - name: Clippy
         shell: bash
@@ -306,13 +306,13 @@ jobs:
       matrix:
         target: [x64]
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
           architecture: ${{ matrix.target }}
       - name: Build wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
           args: --release --locked --out dist
@@ -334,7 +334,7 @@ jobs:
             exit 1
           fi
           cat wheel-tests.log
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-windows-${{ matrix.target }}
           path: dist
@@ -350,8 +350,8 @@ jobs:
       matrix:
         target: [x64]
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
           architecture: ${{ matrix.target }}
@@ -382,7 +382,7 @@ jobs:
             exit 1
           fi
       - name: Build OV wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
           args: --release --locked --no-default-features --features openvino-backend,pyo3/extension-module --out dist
@@ -412,7 +412,7 @@ jobs:
             exit 1
           fi
           cat wheel-tests.log
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-ov-windows-${{ matrix.target }}
           path: dist
@@ -427,12 +427,12 @@ jobs:
           - runner: macos-14      # apple silicon
             target: aarch64
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
       - name: Build wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
           args: --release --locked --out dist
@@ -454,7 +454,7 @@ jobs:
             exit 1
           fi
           cat wheel-tests.log
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-macos-${{ matrix.target }}
           path: dist
@@ -471,8 +471,8 @@ jobs:
       matrix:
         target: [aarch64]
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
       - run: python -m pip install pytest pillow numpy "openvino==${{ env.OV_VERSION }}" libclang
@@ -504,7 +504,7 @@ jobs:
             exit 1
           fi
       - name: Build OV wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
           args: --release --locked --no-default-features --features openvino-backend,pyo3/extension-module --out dist
@@ -563,7 +563,7 @@ jobs:
           ls -lt ~/Library/Logs/DiagnosticReports/ 2>/dev/null | head -n 10 || echo "(no DiagnosticReports)"
           latest=$(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -n 1)
           if [ -n "$latest" ]; then echo "== $latest (first 600 lines)"; head -n 600 "$latest"; fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-ov-macos-${{ matrix.target }}
           path: dist
@@ -573,21 +573,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Build sdist
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           command: sdist
           args: --out dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-sdist
           path: dist
 
-  # Tag-only: proves the pinned model-weights release (see MODELS_TAG in
-  # src/lib.rs, published by the Models workflow) serves the exact asset names
-  # the runtime downloads. No checkout and no local weights: constructing an
-  # engine must fetch both files and report `downloaded`.
+  # Tag-only: proves the pinned model-weights release (see models/models.json,
+  # published by the Models workflow) serves the exact asset names
+  # the runtime downloads. The checkout supplies the manifest only; no local
+  # weights are used, so constructing an engine must fetch both files and
+  # report `downloaded`.
   download-check:
     name: Check on-demand model download
     runs-on: ubuntu-latest
@@ -595,11 +596,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [version-check, linux]
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: wheels-linux-x86_64
           path: dist
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
       - run: python -m pip install dist/*.whl
@@ -622,8 +624,12 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
+          import json
           import urllib.request
-          base = "https://github.com/phruut/readrs/releases/download/models-v1"
+          from pathlib import Path
+
+          tag = json.loads(Path("models/models.json").read_text(encoding="utf-8"))["tag"]
+          base = f"https://github.com/phruut/readrs/releases/download/{tag}"
           names = [
               f"ppocrv6_{size}_{kind}.{ext}"
               for size in ("small", "medium")
@@ -646,11 +652,11 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [version-check, linux-ov]
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: wheels-ov-linux-x86_64
           path: dist
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
       - run: python -m pip install pillow dist/*.whl
@@ -684,12 +690,12 @@ jobs:
     timeout-minutes: 20
     needs: [linux]
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v7
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: wheels-linux-x86_64
           path: dist
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.8"
       - name: Install abi3 wheel and OCR a tiny fixture
@@ -718,12 +724,12 @@ jobs:
     timeout-minutes: 30
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
-      - name: Re-hash the live models-v1 release against the manifest
-        run: python scripts/verify_model_manifest.py
+      - name: Re-hash the live model release against the manifest
+        run: python scripts/verify_model_manifest.py --base-url https://github.com/phruut/readrs/releases/download
 
   # Tag-only: attach the prebuilt wheels (+ sdist) to the GitHub release so
   # consumers can install without Rust/MSVC, e.g.
@@ -739,10 +745,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           files: dist/*

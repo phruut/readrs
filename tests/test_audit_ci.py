@@ -40,9 +40,21 @@ def _job_block(name):
     return match.group(1)
 
 
-def test_ci_uses_one_artifact_action_major():
-    majors = set(re.findall(r"actions/(?:upload|download)-artifact@v(\d+)", _ci()))
-    assert majors == {"7"}, majors
+def test_ci_actions_pinned_to_verified_shas():
+    lines = [
+        re.sub(r"^- ", "", line.strip())
+        for line in _ci().splitlines()
+        if re.match(r"^(- )?uses: ", line.strip())
+    ]
+    assert lines, "no uses: entries found"
+    for line in lines:
+        assert re.search(r"@[0-9a-f]{40} # \S+$", line), line
+    artifact_versions = {
+        re.search(r"# (v\d+)$", line).group(1)
+        for line in lines
+        if "actions/upload-artifact@" in line or "actions/download-artifact@" in line
+    }
+    assert artifact_versions == {"v7"}, artifact_versions
 
 
 def test_ci_jobs_have_timeouts():
@@ -71,12 +83,20 @@ def test_ci_lint_scope_and_clippy_targets():
 def test_ci_weekly_asset_check_and_python38_floor():
     text = _ci()
     assert re.search(r"schedule:\n(?:.*\n){1,6}?\s*- cron:", text)
-    assert "scripts/verify_model_manifest.py" in text
+    assert (
+        "verify_model_manifest.py --base-url "
+        "https://github.com/phruut/readrs/releases/download" in text
+    )
     assert "python-version: \"3.8\"" in _job_block("python38")
     assert "runs-on: ubuntu-22.04" in _job_block("python38")
     # The download checks stay tag-only; the schedule covers asset hashes.
     assert "startsWith(github.ref, 'refs/tags/v')" in _job_block("download-check")
     assert "startsWith(github.ref, 'refs/tags/v')" in _job_block("ov-download-check")
+    # C1: the checkout supplies the manifest, which is the tag source of truth.
+    download = _job_block("download-check")
+    assert "actions/checkout@" in download
+    assert 'json.loads(Path("models/models.json")' in download
+    assert "src/lib.rs" not in text and "models-v1" not in text
 
 
 @requires_ov_both
