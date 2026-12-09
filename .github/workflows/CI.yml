@@ -46,6 +46,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --locked
+      # `cargo test` skips build-script tests; the Mach-O rewrite/strip code in
+      # build.rs only runs on macOS OV wheels, so pin it here (audit T3).
+      - name: Test the build script's Mach-O helpers
+        run: |
+          rustc --edition 2021 --test build.rs -o build-rs-tests
+          ./build-rs-tests
       - run: python -m pip install maturin pytest pillow numpy
       # Self-contained test wheel: bundles every size so the suite stays
       # offline and never depends on release assets. The platform jobs below
@@ -254,7 +260,7 @@ jobs:
           path: dist
 
   lint-ov:
-    name: Clippy (OpenVINO)
+    name: Clippy and Rust tests (OpenVINO)
     if: github.event_name != 'push' || github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -279,6 +285,9 @@ jobs:
           export OV_LIB_DIR LIBCLANG_PATH
           export LD_LIBRARY_PATH="$OV_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo clippy --release --locked --no-default-features --features openvino-backend -- -D warnings
+          # The OV Rust unit tests (bucket selection, backend setup) only ran
+          # locally before; the wheel suite does not exercise them (audit T2).
+          cargo test --release --locked --no-default-features --features openvino-backend
 
   windows:
     if: github.event_name != 'push' || github.ref_type == 'tag'
@@ -593,6 +602,26 @@ jobs:
           assert (cfg['det_source'], cfg['rec_source']) == ('downloaded', 'downloaded'), cfg
           print('download OK:', cfg['det_model_size'], cfg['det_source'], cfg['rec_source'])
           "
+      # The engine above pulls tiny only; small and medium asset names are
+      # never fetched otherwise (audit T7). A HEAD proves each name resolves on
+      # the pinned weights release without downloading the 220 MB of bodies.
+      - name: Check small and medium asset names resolve
+        shell: bash
+        run: |
+          python - <<'PY'
+          import urllib.request
+          base = "https://github.com/phruut/readrs/releases/download/models-v1"
+          names = [
+              f"ppocrv6_{size}_{kind}.{ext}"
+              for size in ("small", "medium")
+              for kind in ("det", "rec")
+              for ext in ("onnx", "xml", "bin")
+          ]
+          for name in names:
+              with urllib.request.urlopen(urllib.request.Request(f"{base}/{name}", method="HEAD"), timeout=30) as r:
+                  assert r.status == 200, (name, r.status)
+              print("asset OK:", name)
+          PY
 
   # Tag-only: proves the pinned model-weights release serves the exact IR asset
   # names the OV backend downloads (mirrors download-check). No checkout, no

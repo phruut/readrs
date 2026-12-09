@@ -11,6 +11,7 @@ import functools
 import http.server
 import io
 import json
+import math
 import os
 import shutil
 import threading
@@ -18,7 +19,7 @@ import time
 
 import pytest
 import readrs
-from PIL import Image
+from PIL import Image, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = os.path.join(HERE, "fixtures", "document.png")  # two-pane UI screenshot
@@ -72,6 +73,27 @@ def test_known_text_detected():
     norm = "".join(ch for ch in r["text"].upper() if ch.isalnum())
     assert "INFRAESTRUTURA" in norm
     assert "IPCMAPSMUNICIPIO" in norm
+
+
+def test_module_ocr_and_base64_match_engine():
+    # module-level functions share one default engine; both must return exactly
+    # what an explicit engine returns for the same input (T4)
+    data = _small()
+    expected = readrs.OcrEngine().ocr(data)
+    assert readrs.ocr(data) == expected
+    assert readrs.ocr_base64(base64.b64encode(data).decode()) == expected
+    eng = readrs.OcrEngine()
+    assert eng.ocr_base64(base64.b64encode(data).decode()) == expected
+
+
+def test_ocr_base64_rejects_invalid_base64():
+    # bad base64 is a ValueError that names the argument, not a crash or a
+    # "could not determine image format" from the decoder (T4)
+    for bad in ("not base64!!", "a", "===="):
+        with pytest.raises(ValueError, match="invalid base64"):
+            readrs.ocr_base64(bad)
+        with pytest.raises(ValueError, match="invalid base64"):
+            readrs.OcrEngine().ocr_base64(bad)
 
 
 def test_rec_pool_is_deterministic():
@@ -152,6 +174,49 @@ def test_prepare_returns_image_bytes():
     r = eng.ocr(pb)
     norm = "".join(c for c in r["text"].upper() if c.isalnum())
     assert "INFRAESTRUTURA" in norm
+
+
+def _bar_slope_deg(img):
+    """Least-squares tilt of the dark horizontal bars in the image."""
+    g = img.convert("L")
+    w, h = g.size
+    px = g.load()
+    xs, ys = [], []
+    for x in range(w):
+        rows = [y for y in range(h) if px[x, y] < 128]
+        if len(rows) >= 3:
+            xs.append(x)
+            ys.append(sum(rows) / len(rows))
+    if len(xs) < 10:
+        return None
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    var = sum((x - mx) ** 2 for x in xs)
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    return math.degrees(math.atan2(cov, var))
+
+
+@pytest.mark.parametrize("angle", (8, -6, 0))
+def test_deskew_straightens_and_uses_the_right_sign(angle):
+    """Deskew must leave the bars level for either tilt direction; the old
+    canvas-size check passed even when the rotation sign was wrong."""
+    im = Image.new("L", (900, 300), 255)
+    draw = ImageDraw.Draw(im)
+    for k in range(6):
+        draw.rectangle([80, 90 + k * 30, 820, 94 + k * 30], fill=0)
+    im = im.convert("RGB")
+    rot = im.rotate(angle, expand=True, fillcolor=(255, 255, 255))
+    buf = io.BytesIO()
+    rot.save(buf, format="PNG")
+
+    raw = _bar_slope_deg(rot)
+    # PIL rotates counter-clockwise for positive angles; the measured dark-row
+    # slope in image coordinates runs the other way
+    assert raw is not None and abs(raw + angle) < 2, f"tilt not set up: {raw}"
+    prepared = Image.open(io.BytesIO(readrs.prepare(buf.getvalue(), deskew=True)))
+    residual = _bar_slope_deg(prepared)
+    assert residual is not None and abs(residual) < 0.5, (
+        f"deskew left {residual:.2f} deg of {raw:.2f} deg tilt"
+    )
 
 
 def test_auto_orient_applies_exif_and_can_be_disabled():
@@ -882,6 +947,55 @@ def test_mirror_download_rejects_wrong_checksum(tmp_path, monkeypatch):
         server.server_close()
     assert not (cache / "tiny" / "det.onnx").exists()
     assert not (cache / "tiny" / "rec.onnx").exists()
+
+
+@requires_ort
+def test_concurrent_first_fill_lands_one_complete_cache(tmp_path, monkeypatch):
+    """Several engines racing on an empty cache must all resolve the weights and
+    leave exactly one complete file set: unique temp names keep writers apart,
+    and a rename never leaves a partial file under the real name."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    asset_root = tmp_path / "mirror" / MODELS_TAG
+    asset_root.mkdir(parents=True)
+    for local_name, asset in (
+        ("det.onnx", "ppocrv6_tiny_det.onnx"),
+        ("rec.onnx", "ppocrv6_tiny_rec.onnx"),
+    ):
+        shutil.copy(os.path.join(MODELS_DIR, "tiny", local_name), asset_root / asset)
+
+    cache = tmp_path / "cache"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    server = _serve_directory(asset_root.parent)
+    try:
+        monkeypatch.setenv(
+            "READRS_RELEASE_BASE", f"http://127.0.0.1:{server.server_port}/"
+        )
+
+        def build(_):
+            eng = readrs.OcrEngine(
+                model_size="tiny", threads=2, model_dir=str(empty), cache_dir=str(cache)
+            )
+            return eng.config["det_source"], eng.config["rec_source"]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(build, range(4)))
+        if any(src == "bundled" for pair in results for src in pair):
+            pytest.skip("bundled-all wheel resolves weights before the cache")
+        for pair in results:
+            # a racing engine may reuse a file the other just wrote, so both
+            # `cached` and `downloaded` are valid; anything else is a bug
+            assert set(pair) <= {"downloaded", "cached"}, pair
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    names = sorted(p.name for p in (cache / "tiny").iterdir())
+    assert names == ["det.onnx", "rec.onnx"], f"temp residue in cache: {names}"
+    for name in names:
+        with open(os.path.join(MODELS_DIR, "tiny", name), "rb") as f:
+            assert (cache / "tiny" / name).read_bytes() == f.read()
 
 
 @requires_ort
