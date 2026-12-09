@@ -32,9 +32,10 @@
 
 use crate::cv;
 use crate::ocr::{
-    check_det_dims, crop_boxes, ctc_decode, filter_results, plan_rec_batches, postprocess_det,
-    prepare_det_input, quad_to_box4, rec_width, resize_to_tensor, run_rec_jobs, split_page_results,
-    stack_pages, DetParams, ImageRgb, OcrResult, LIMIT_SIDE_LEN, MAX_SIDE_LIMIT, REC_H,
+    check_det_dims, crop_boxes, crop_geometry, ctc_decode, filter_results, plan_rec_batches,
+    postprocess_det, prepare_det_input, quad_to_box4, rec_width, resize_to_tensor, run_rec_jobs,
+    split_page_results, stack_pages, DetParams, ImageRgb, OcrResult, LIMIT_SIDE_LEN,
+    MAX_SIDE_LIMIT, REC_H,
 };
 use openvino::{
     CompiledModel, Core, DeviceType, ElementType, InferRequest, PartialShape, Shape, Tensor,
@@ -419,8 +420,14 @@ impl OvEngine {
     pub fn det(&mut self, img: &ImageRgb) -> Result<Vec<[i32; 4]>, String> {
         let workers = Arc::clone(&self.workers);
         workers.install(|| {
-            let (_crops, boxes) = self.detect_crops(img)?;
-            Ok(boxes.iter().map(quad_to_box4).collect())
+            let boxes = self.detect_boxes(img)?;
+            // Boxes whose crop would be empty are dropped from `ocr` output, so
+            // keep `det` aligned with it without extracting the crops.
+            Ok(boxes
+                .iter()
+                .filter(|q| crop_geometry(q).is_some())
+                .map(quad_to_box4)
+                .collect())
         })
     }
 
@@ -428,6 +435,11 @@ impl OvEngine {
         &mut self,
         img: &ImageRgb,
     ) -> Result<(Vec<ImageRgb>, Vec<[cv::Pt; 4]>), String> {
+        let boxes = self.detect_boxes(img)?;
+        Ok(crop_boxes(img, &boxes))
+    }
+
+    fn detect_boxes(&mut self, img: &ImageRgb) -> Result<Vec<[cv::Pt; 4]>, String> {
         let dbg = std::env::var("OCR_DEBUG").is_ok();
         let t0 = std::time::Instant::now();
         let (rw, rh) = prepare_det_input(
@@ -483,8 +495,7 @@ impl OvEngine {
             );
         }
         let data = out.get_data::<f32>().map_err(|e| ov_err("det read", e))?;
-        let boxes = postprocess_det(img, data, pw, ph, params)?;
-        Ok(crop_boxes(img, &boxes))
+        postprocess_det(img, data, pw, ph, params)
     }
 
     fn recognize(

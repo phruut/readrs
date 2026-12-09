@@ -326,12 +326,23 @@ impl Engine {
     pub fn det(&mut self, img: &ImageRgb) -> ort::Result<Vec<[i32; 4]>> {
         let workers = Arc::clone(&self.workers);
         workers.install(|| {
-            let (_crops, boxes) = self.detect_crops(img)?;
-            Ok(boxes.iter().map(quad_to_box4).collect())
+            let boxes = self.detect_boxes(img)?;
+            // Boxes whose crop would be empty are dropped from `ocr` output, so
+            // keep `det` aligned with it without extracting the crops.
+            Ok(boxes
+                .iter()
+                .filter(|q| crop_geometry(q).is_some())
+                .map(quad_to_box4)
+                .collect())
         })
     }
 
     fn detect_crops(&mut self, img: &ImageRgb) -> ort::Result<(Vec<ImageRgb>, Vec<[cv::Pt; 4]>)> {
+        let boxes = self.detect_boxes(img)?;
+        Ok(crop_boxes(img, &boxes))
+    }
+
+    fn detect_boxes(&mut self, img: &ImageRgb) -> ort::Result<Vec<[cv::Pt; 4]>> {
         let dbg = std::env::var("OCR_DEBUG").is_ok();
         let t0 = std::time::Instant::now();
         // ---------- detection ----------
@@ -371,7 +382,7 @@ impl Engine {
             }
             postprocess_det(img, pred, pw, ph, params).map_err(ort::Error::new)?
         };
-        Ok(crop_boxes(img, &boxes))
+        Ok(boxes)
     }
 
     fn recognize(
@@ -930,8 +941,9 @@ pub(crate) fn quad_to_box4(q: &[cv::Pt; 4]) -> [i32; 4] {
     [left as i32, top as i32, right as i32, bottom as i32]
 }
 
-/// get_minarea_rect_crop + get_rotate_crop_image.
-pub(crate) fn crop_quad(img: &ImageRgb, quad: &[cv::Pt; 4]) -> Option<ImageRgb> {
+/// Ordered corners and output size of the rotated crop; `None` when the crop
+/// would be empty. Pixel extraction stays in `crop_quad`.
+pub(crate) fn crop_geometry(quad: &[cv::Pt; 4]) -> Option<([cv::Pt; 4], usize, usize)> {
     // get_minarea_rect_crop: minAreaRect of the (already rectangular) quad, then order points.
     let (rect, _side) = cv::min_area_rect(quad);
     // order points like get_minarea_rect_crop: sort by x, pick a/b/c/d
@@ -947,6 +959,12 @@ pub(crate) fn crop_quad(img: &ImageRgb, quad: &[cv::Pt; 4]) -> Option<ImageRgb> 
     if cw == 0 || ch == 0 {
         return None;
     }
+    Some((ordered, cw, ch))
+}
+
+/// get_minarea_rect_crop + get_rotate_crop_image.
+pub(crate) fn crop_quad(img: &ImageRgb, quad: &[cv::Pt; 4]) -> Option<ImageRgb> {
+    let (ordered, cw, ch) = crop_geometry(quad)?;
     // Fast path: an axis-aligned rectangle on integer coordinates (the common
     // case for clean scans — detected boxes are rounded to integers). The
     // perspective transform then degenerates to an integer translation and the
@@ -988,7 +1006,7 @@ pub(crate) fn crop_quad(img: &ImageRgb, quad: &[cv::Pt; 4]) -> Option<ImageRgb> 
 // split are backend-independent. Each backend supplies only its tensor calls
 // and session construction; everything after inference lives here once.
 
-/// Detection knobs for one `detect_crops` pass.
+/// Detection knobs for one `detect_boxes` pass.
 #[derive(Clone, Copy)]
 pub(crate) struct DetParams {
     pub box_thresh: f32,

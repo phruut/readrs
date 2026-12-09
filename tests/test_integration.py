@@ -640,6 +640,18 @@ def test_det_only_matches_ocr_boxes():
         eng.det(b"invalid")
 
 
+def test_det_does_not_extract_crops(capfd, monkeypatch):
+    # F3: detection-only calls must not pay for recognition crops.
+    monkeypatch.setenv("OCR_DEBUG", "1")
+    eng = readrs.OcrEngine(model_size="tiny", threads=2)
+    data = _small()
+    capfd.readouterr()
+    eng.det(data)
+    assert "[dbg] crops (" not in capfd.readouterr().err
+    eng.ocr(data)
+    assert "[dbg] crops (" in capfd.readouterr().err
+
+
 def test_rec_returns_reads_ocr_text_score_would_drop():
     # `rec()` is documented as unfiltered: crops whose read is whitespace-only
     # or below `text_score` are still returned, while `ocr` drops them
