@@ -41,6 +41,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASE_BASE: &str = "https://github.com/phruut/readrs/releases/download";
 const MODEL_MANIFEST: &str = include_str!("../models/models.json");
 
+/// Hard cap on the body of a single downloaded asset. The largest shipped
+/// asset is about 76.5 MB, so 160 MiB leaves headroom while bounding memory.
+const MAX_ASSET_BYTES: usize = 160 * 1024 * 1024;
+
 /// The model manifest, parsed once. Assets map a release asset name to its
 /// lowercase-hex SHA-256; byte sizes are checked by the staging verifier.
 struct ModelManifest {
@@ -82,6 +86,7 @@ fn model_sha256() -> &'static std::collections::BTreeMap<String, String> {
     &manifest().assets
 }
 
+
 /// Pinned digest for one release asset, or `None` for an unknown asset.
 fn expected_sha256(asset: &str) -> Option<&'static str> {
     model_sha256().get(asset).map(String::as_str)
@@ -112,14 +117,6 @@ fn verify_weights(asset: &str, bytes: &[u8]) -> Result<(), String> {
 
 pub(crate) fn parse_dict(json: &str) -> Vec<String> {
     serde_json::from_str(json).expect("embedded char_dict.json is valid")
-}
-
-pub(crate) fn parse_dict_owned(json: &str, size: &str) -> PyResult<Vec<String>> {
-    serde_json::from_str(json).map_err(|e| {
-        PyValueError::new_err(format!(
-            "invalid char_dict.json for {size:?} in model_dir: {e}"
-        ))
-    })
 }
 
 pub(crate) fn check_size(size: &str) -> PyResult<()> {
@@ -170,28 +167,85 @@ pub(crate) fn resolve_model_dir(explicit: Option<&str>) -> Option<std::path::Pat
 }
 
 /// Local `{model_dir}/{size}/{filename}` override, when present and plausible.
-/// A file too small to be real weights (a placeholder or git-lfs pointer) is
-/// ignored with a warning instead of silently shadowing bundled/cached weights.
+/// A missing file falls back to bundled/cached/downloaded weights. Any other
+/// I/O error, or a file that is too small or has the wrong magic, is reported
+/// with its path instead of being silently ignored. A file too small to be real
+/// weights (a placeholder or git-lfs pointer) keeps the warning-only policy.
 #[cfg(feature = "ort-backend")]
-fn local_model_bytes(dir: Option<&std::path::Path>, size: &str, filename: &str) -> Option<Vec<u8>> {
-    let path = dir?.join(size).join(filename);
-    let bytes = std::fs::read(&path).ok()?;
-    if bytes.len() > 1024 {
-        return Some(bytes);
+fn local_model_bytes(
+    dir: Option<&std::path::Path>,
+    size: &str,
+    filename: &str,
+) -> PyResult<Option<Vec<u8>>> {
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let path = dir.join(size).join(filename);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(PyRuntimeError::new_err(format!(
+                "failed to read local weights {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    if bytes.len() <= 1024 {
+        eprintln!(
+            "[readrs] ignoring {} ({} bytes): too small for model weights",
+            path.display(),
+            bytes.len()
+        );
+        return Ok(None);
     }
-    eprintln!(
-        "[readrs] ignoring {} ({} bytes): too small for model weights",
-        path.display(),
-        bytes.len()
-    );
-    None
+    if !plausible_weights(filename, &bytes) {
+        return Err(PyRuntimeError::new_err(format!(
+            "local weights {} ({} bytes) have the wrong magic or are truncated; \
+             replace the file or remove it to use bundled/cached weights",
+            path.display(),
+            bytes.len()
+        )));
+    }
+    Ok(Some(bytes))
 }
 
-/// Optional `{model_dir}/{size}/char_dict.json` for custom recognizers.
-pub(crate) fn local_dict(dir: Option<&std::path::Path>, size: &str) -> Option<String> {
-    std::fs::read_to_string(dir?.join(size).join("char_dict.json"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+/// Optional `{model_dir}/{size}/char_dict.json` for custom recognizers, parsed
+/// once here so a broken local dictionary can name its path in the error.
+/// Missing -> None (embedded dictionary); every other I/O or decode failure is
+/// an error rather than a silent fallback.
+pub(crate) fn local_dict(
+    dir: Option<&std::path::Path>,
+    size: &str,
+) -> PyResult<Option<Vec<String>>> {
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let path = dir.join(size).join("char_dict.json");
+    let json = match std::fs::read_to_string(&path) {
+        Ok(json) => json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // `read_to_string` reports invalid UTF-8 as InvalidData; that is a
+        // decode error, not a missing file, and must name the path.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(PyValueError::new_err(format!(
+                "invalid UTF-8 in {}: {e}",
+                path.display()
+            )))
+        }
+        Err(e) => {
+            return Err(PyRuntimeError::new_err(format!(
+                "failed to read local dictionary {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    serde_json::from_str(&json).map(Some).map_err(|e| {
+        PyValueError::new_err(format!(
+            "invalid char_dict.json for {size:?} at {}: {e}",
+            path.display()
+        ))
+    })
 }
 
 /// Release asset names must match the files in the pinned weights release
@@ -224,7 +278,7 @@ pub(crate) fn resolve_det(
     model_dir: Option<&std::path::Path>,
     cache_root: &std::path::Path,
 ) -> PyResult<(Cow<'static, [u8]>, &'static str)> {
-    if let Some(bytes) = local_model_bytes(model_dir, size, "det.onnx") {
+    if let Some(bytes) = local_model_bytes(model_dir, size, "det.onnx")? {
         return Ok((Cow::Owned(bytes), "local"));
     }
     if let Some(bytes) = bundled_det(size) {
@@ -243,11 +297,11 @@ pub(crate) fn resolve_rec(
     model_dir: Option<&std::path::Path>,
     cache_root: &std::path::Path,
 ) -> PyResult<ResolvedRec> {
-    let dict = match local_dict(model_dir, size) {
-        Some(json) => parse_dict_owned(&json, size)?,
+    let dict = match local_dict(model_dir, size)? {
+        Some(dict) => dict,
         None => parse_dict(if size == "tiny" { TINY_DICT } else { BIG_DICT }),
     };
-    if let Some(bytes) = local_model_bytes(model_dir, size, "rec.onnx") {
+    if let Some(bytes) = local_model_bytes(model_dir, size, "rec.onnx")? {
         return Ok((Cow::Owned(bytes), dict, "local"));
     }
     if let Some(bytes) = bundled_rec(size) {
@@ -445,9 +499,25 @@ pub(crate) fn fetch_cached_with_hint(
     let expected_len: Option<usize> = resp
         .header("Content-Length")
         .and_then(|v| v.trim().parse().ok());
+    if let Some(announced) = expected_len {
+        if announced > MAX_ASSET_BYTES {
+            return Err(PyRuntimeError::new_err(format!(
+                "asset {asset} from {url} announces {announced} bytes, \
+                 exceeding the {MAX_ASSET_BYTES}-byte per-asset cap"
+            )));
+        }
+    }
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes)
+    let mut bounded = std::io::Read::take(resp.into_reader(), (MAX_ASSET_BYTES + 1) as u64);
+    std::io::Read::read_to_end(&mut bounded, &mut bytes)
         .map_err(|e| PyRuntimeError::new_err(format!("failed reading {size} model: {e}")))?;
+    if bytes.len() > MAX_ASSET_BYTES {
+        return Err(PyRuntimeError::new_err(format!(
+            "asset {asset} from {url} exceeds the {MAX_ASSET_BYTES}-byte per-asset cap \
+             ({} bytes read); no cache entry was written",
+            bytes.len()
+        )));
+    }
     if let Some(expected) = expected_len {
         if bytes.len() != expected {
             return Err(PyRuntimeError::new_err(format!(
