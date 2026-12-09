@@ -60,6 +60,11 @@ pub(crate) fn ov_staging_names(
                 "libopenvino_arm_cpu_plugin.so",
             ],
         )),
+        // macOS core libs are versioned `.dylib`. The CPU plugin suffix is
+        // `.so`, not `.dylib`: the only macOS wheel published for the pinned
+        // openvino==2026.4.1 is `macosx_11_0_arm64` and its file list has
+        // `libopenvino_arm_cpu_plugin.so`. Keep that ELF-style suffix here
+        // and in scripts/check_wheel_runtime.py.
         "macos" => Some((
             &[
                 "libopenvino.",
@@ -156,11 +161,16 @@ pub(crate) fn pick_ov_file(
 /// Remove stale staged runtime files from `OUT_DIR`: anything matching the
 /// vendored prefixes for this target, or `plugins.xml`, that is not in `keep`.
 pub(crate) fn prune_ov_staging(target_os: &str, keep: &[String]) {
+    let dest = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    prune_ov_staging_in(target_os, keep, &dest);
+}
+
+/// The filesystem half of `prune_ov_staging` (unit-tested with a temp dir).
+pub(crate) fn prune_ov_staging_in(target_os: &str, keep: &[String], dest: &Path) {
     let Some((common, plugins)) = ov_staging_names(target_os) else {
         return;
     };
-    let dest = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    let Ok(entries) = std::fs::read_dir(&dest) else {
+    let Ok(entries) = std::fs::read_dir(dest) else {
         return;
     };
     for entry in entries.flatten() {
@@ -178,6 +188,20 @@ pub(crate) fn prune_ov_staging(target_os: &str, keep: &[String]) {
                 }
             }
         }
+    }
+}
+
+/// Copy every selected runtime source into `dest` unconditionally. Freshness
+/// is never inferred from metadata: a source with the same length but
+/// different bytes must still refresh the staged file (audit C5). Only
+/// `plugins.xml` may be reused when byte-identical (`stage_plugins_xml`).
+pub(crate) fn stage_ov_files(src: &Path, dest: &Path, selected: &[(String, String)]) {
+    for (from_name, to_name) in selected {
+        let from = src.join(from_name);
+        let to = dest.join(to_name);
+        std::fs::copy(&from, &to)
+            .unwrap_or_else(|e| panic!("openvino-backend: copy {} failed: {e}", from.display()));
+        println!("cargo:warning=openvino-backend: staged {to_name}");
     }
 }
 
@@ -202,6 +226,7 @@ pub(crate) fn stage_ov_libs(target_os: &str, target_arch: &str) {
                  (`pip install openvino==<OV_VERSION>`, then `<python>/site-packages/openvino/libs`)"
             )
         });
+    println!("cargo:rerun-if-changed={}", src.display());
     let src_canon = std::fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
     let available: Vec<String> = std::fs::read_dir(&src)
         .unwrap_or_else(|e| panic!("openvino-backend: cannot list {}: {e}", src.display()))
@@ -227,6 +252,10 @@ pub(crate) fn stage_ov_libs(target_os: &str, target_arch: &str) {
                 available.join(", ")
             );
         };
+        println!(
+            "cargo:rerun-if-changed={}",
+            src.join(&source_name).display()
+        );
         let staged_name = recorded_library_name(&src.join(&source_name), target_os)
             .map(|raw| library_basename(&raw).to_string())
             .filter(|n| !n.contains(['/', '\\']))
@@ -246,23 +275,7 @@ pub(crate) fn stage_ov_libs(target_os: &str, target_arch: &str) {
     keep.push("plugins.xml".to_string());
     prune_ov_staging(target_os, &keep);
 
-    for (from_name, to_name) in &staged {
-        let from = src.join(from_name);
-        let to = dest.join(to_name);
-        // Skip unchanged copies so rebuilds stay cheap.
-        let fresh = to
-            .metadata()
-            .map(|m| m.len() != from.metadata().map(|m| m.len()).unwrap_or(u64::MAX))
-            .unwrap_or(true);
-        if fresh {
-            std::fs::copy(&from, &to).unwrap_or_else(|e| {
-                panic!("openvino-backend: copy {} failed: {e}", from.display())
-            });
-            println!("cargo:warning=openvino-backend: staged {to_name}");
-        } else {
-            println!("cargo:warning=openvino-backend: reused {to_name}");
-        }
-    }
+    stage_ov_files(&src, &dest, &staged);
     stage_plugins_xml(&dest, staged_plugin);
 
     // Build-time proof that the vendored runtime is new enough for this code:
@@ -334,6 +347,56 @@ pub(crate) fn is_vendored_ov_lib(target_os: &str, name: &str) -> bool {
         .any(|p| name.starts_with(p))
 }
 
+/// Active `bundled-*` size features (C27). `bundled-all` enables the three
+/// concrete sizes, so only those drive the model-file check.
+pub(crate) fn active_bundled_sizes() -> Vec<&'static str> {
+    [
+        ("CARGO_FEATURE_BUNDLED_TINY", "tiny"),
+        ("CARGO_FEATURE_BUNDLED_SMALL", "small"),
+        ("CARGO_FEATURE_BUNDLED_MEDIUM", "medium"),
+    ]
+    .into_iter()
+    .filter(|(env, _)| std::env::var_os(env).is_some())
+    .map(|(_, size)| size)
+    .collect()
+}
+
+/// Tailored error for a `bundled-*` build that cannot work (C27). The
+/// embedded ONNX weights are gated on `ort-backend`, and the sdist includes
+/// only character dictionaries under `models/`, so a bundled build needs a
+/// git clone. `None` means the build may proceed.
+pub(crate) fn bundled_weights_error(
+    bundled: &[&str],
+    ort_enabled: bool,
+    models_dir: &Path,
+) -> Option<String> {
+    if bundled.is_empty() {
+        return None;
+    }
+    let features = bundled.join(", ");
+    if !ort_enabled {
+        return Some(format!(
+            "bundled weight features ({features}) require `ort-backend`: the OpenVINO backend \
+             loads IR files and does not embed ONNX weights. Drop bundled-* for an OpenVINO build"
+        ));
+    }
+    let missing: Vec<String> = bundled
+        .iter()
+        .flat_map(|size| ["det.onnx", "rec.onnx"].map(|f| models_dir.join(size).join(f)))
+        .filter(|p| !p.is_file())
+        .map(|p| p.display().to_string())
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "bundled weight features ({features}) need model files that are absent: {}. \
+         The source distribution includes only character dictionaries; build from a git clone \
+         or disable bundled-* and download weights at runtime",
+        missing.join(", ")
+    ))
+}
+
 /// Write a minimal `plugins.xml` beside the staged libs registering the CPU
 /// plugin. Without it, `ov::Core` falls back to `register_compile_time_plugins`,
 /// whose baked-in candidate names only resolve when they literally match the
@@ -358,5 +421,115 @@ pub(crate) fn stage_plugins_xml(dest: &std::path::Path, staged_plugin: Option<St
         println!("cargo:warning=openvino-backend: staged plugins.xml (CPU -> ./{plugin})");
     } else {
         println!("cargo:warning=openvino-backend: reused plugins.xml");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "readrs-staging-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn stage_overwrites_same_length_different_bytes() {
+        let root = temp_dir("copy");
+        let src = root.join("src");
+        let dest = root.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let source = src.join("libopenvino.so.2641");
+        let target = dest.join("libopenvino.so.2641");
+        std::fs::write(&source, vec![0xaau8; 64]).unwrap();
+        std::fs::write(&target, vec![0xbbu8; 64]).unwrap();
+        assert_eq!(
+            source.metadata().unwrap().len(),
+            target.metadata().unwrap().len()
+        );
+        stage_ov_files(
+            &src,
+            &dest,
+            &[(
+                "libopenvino.so.2641".to_string(),
+                "libopenvino.so.2641".to_string(),
+            )],
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), vec![0xaau8; 64]);
+    }
+
+    #[test]
+    fn prune_removes_stale_versioned_file_and_keeps_selected() {
+        let dir = temp_dir("prune");
+        for name in [
+            "libopenvino.so.2641",
+            "libopenvino.so.2640",
+            "plugins.xml",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        prune_ov_staging_in(
+            "linux",
+            &["libopenvino.so.2641".into(), "plugins.xml".into()],
+            &dir,
+        );
+        assert!(dir.join("libopenvino.so.2641").is_file());
+        assert!(dir.join("plugins.xml").is_file());
+        assert!(dir.join("notes.txt").is_file());
+        assert!(!dir.join("libopenvino.so.2640").exists());
+    }
+
+    #[test]
+    fn plugins_xml_writes_expected_content_and_reuses_identical() {
+        let dir = temp_dir("xml");
+        let plugin = Some("libopenvino_intel_cpu_plugin.so".to_string());
+        stage_plugins_xml(&dir, plugin.clone());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("plugins.xml")).unwrap(),
+            "<ie>\n    <plugins>\n        <plugin name=\"CPU\" \
+             location=\"./libopenvino_intel_cpu_plugin.so\"/>\n    </plugins>\n</ie>\n"
+        );
+        let before = std::fs::metadata(dir.join("plugins.xml"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        stage_plugins_xml(&dir, plugin);
+        let after = std::fs::metadata(dir.join("plugins.xml"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(before, after, "identical plugins.xml must not be rewritten");
+    }
+
+    #[test]
+    fn bundled_weight_guard_is_tailored() {
+        let dir = temp_dir("bundled");
+        assert!(bundled_weights_error(&[], true, &dir).is_none());
+        let err = bundled_weights_error(&["tiny"], false, &dir).unwrap();
+        assert!(
+            err.contains("ort-backend") && err.contains("OpenVINO"),
+            "{err}"
+        );
+        let err = bundled_weights_error(&["tiny"], true, &dir).unwrap();
+        assert!(
+            err.contains("det.onnx") && err.contains("rec.onnx") && err.contains("git clone"),
+            "{err}"
+        );
+        std::fs::create_dir_all(dir.join("tiny")).unwrap();
+        std::fs::write(dir.join("tiny/det.onnx"), b"x").unwrap();
+        std::fs::write(dir.join("tiny/rec.onnx"), b"x").unwrap();
+        assert!(bundled_weights_error(&["tiny"], true, &dir).is_none());
     }
 }
