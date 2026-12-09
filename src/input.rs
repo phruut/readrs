@@ -17,6 +17,10 @@ use std::sync::OnceLock;
 /// bounds total decoder allocation (the image crate default).
 const MAX_DECODE_SIDE: u32 = 20_000;
 const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+/// Cap on the final RGB8 buffer. `image::Limits::max_alloc` is consulted while
+/// decoding, not by `DynamicImage::into_rgb8`, so a grayscale/paletted source
+/// can decode under 512 MiB and still ask for >512 MiB as RGB8.
+const MAX_RGB_ALLOC: u64 = 512 * 1024 * 1024;
 
 fn decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
@@ -24,6 +28,25 @@ fn decode_limits() -> image::Limits {
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     limits
+}
+
+/// Expected RGB8 byte count for `w x h`, checked against the 512 MiB cap with
+/// `u64` arithmetic so a crafted header cannot overflow the multiplication.
+fn checked_rgb_len(w: u32, h: u32) -> Result<usize, String> {
+    let pixels = (w as u64)
+        .checked_mul(h as u64)
+        .ok_or_else(|| "decoded image dimensions are too large".to_string())?;
+    let bytes = pixels
+        .checked_mul(3)
+        .ok_or_else(|| "decoded image dimensions are too large".to_string())?;
+    if bytes > MAX_RGB_ALLOC {
+        return Err(format!(
+            "decoded image would need {:.1} GiB as RGB8 (cap 512 MiB); \
+             resize or crop the source first",
+            bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        ));
+    }
+    Ok(bytes as usize)
 }
 
 /// Decode encoded image bytes (jpeg/png/...) into an RGB buffer. The network
@@ -43,6 +66,11 @@ fn decode_rgb(bytes: &[u8], auto_orient: bool) -> Result<ImageRgb, String> {
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     // Non-PNG decoders ignore the reader limits; set them on the decoder too.
     decoder.set_limits(limits).map_err(|e| e.to_string())?;
+    // The decoder's max_alloc does not cover the RGB8 conversion below, so
+    // bound the final buffer before any pixel data is decoded/expanded.
+    // Orientation only swaps width and height, so the pixel count is unchanged.
+    let (dw, dh) = decoder.dimensions();
+    checked_rgb_len(dw, dh)?;
     let orientation = if auto_orient {
         Some(decoder.orientation().map_err(|e| e.to_string())?)
     } else {
@@ -66,10 +94,13 @@ fn decode_rgb(bytes: &[u8], auto_orient: bool) -> Result<ImageRgb, String> {
 /// images.
 fn encoded_orientation_is_identity(bytes: &[u8]) -> Result<bool, String> {
     use image::ImageDecoder as _;
-    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .into_decoder()
+        .map_err(|e| e.to_string())?;
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    decoder
+        .set_limits(decode_limits())
         .map_err(|e| e.to_string())?;
     Ok(decoder.orientation().map_err(|e| e.to_string())?
         == image::metadata::Orientation::NoTransforms)
@@ -305,5 +336,58 @@ pub(crate) fn prepare_raw(
         Ok(Prepared::Pixels(processed))
     } else {
         encode_png(processed).map(Prepared::Bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgb_len_rejects_20k_square() {
+        let err = checked_rgb_len(20_000, 20_000).unwrap_err();
+        assert!(err.contains("RGB8"), "{err}");
+        assert!(err.contains("cap 512 MiB"), "{err}");
+        assert!(err.contains("1.1 GiB"), "{err}");
+    }
+
+    #[test]
+    fn rgb_len_accepts_just_below_cap() {
+        // sqrt(512 MiB / 3) ~= 13377.5
+        let n = checked_rgb_len(13_377, 13_377).unwrap();
+        assert!(n <= MAX_RGB_ALLOC as usize);
+        assert_eq!(n, 13_377usize.pow(2) * 3);
+        assert!(checked_rgb_len(13_378, 13_378).is_err());
+    }
+
+    #[test]
+    fn rgb_len_rejects_overflow() {
+        assert!(checked_rgb_len(u32::MAX, u32::MAX).is_err());
+        assert!(checked_rgb_len(u32::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn rgb_len_is_symmetric_under_orientation_swap() {
+        assert_eq!(checked_rgb_len(3_000, 7_000), checked_rgb_len(7_000, 3_000));
+    }
+
+    #[test]
+    fn crafted_grayscale_png_is_rejected_before_rgb_alloc() {
+        // 14,000 x 14,000 8-bit grayscale: ~187 MiB decoded (under the
+        // decoder's 512 MiB cap) but ~561 MiB as RGB8. A valid PNG exercises
+        // the real decoder path; the cap must fire before into_rgb8 expands it.
+        let (w, h) = (14_000u32, 14_000u32);
+        let gray = vec![255u8; w as usize * h as usize];
+        let luma = image::GrayImage::from_raw(w, h, gray).unwrap();
+        let mut png = Vec::new();
+        image::DynamicImage::ImageLuma8(luma)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let err = match decode_rgb(&png, false) {
+            Ok(_) => panic!("oversized RGB8 buffer was allocated"),
+            Err(e) => e,
+        };
+        assert!(err.contains("RGB8"), "{err}");
+        assert!(err.contains("cap 512 MiB"), "{err}");
     }
 }

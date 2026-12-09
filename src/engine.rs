@@ -589,12 +589,12 @@ fn finish_ocr(res: Vec<ocr::OcrResult>, transform: preprocess::Transform) -> Raw
     let items = bounds
         .into_iter()
         .map(|(i, b)| {
-            let mapped = transform.map_box([
+            let mapped = transform.clamp_mapped(transform.map_box([
                 b.top_left[0],
                 b.top_left[1],
                 b.bottom_right[0],
                 b.bottom_right[1],
-            ]);
+            ]));
             (
                 i,
                 [mapped[0], mapped[1]],
