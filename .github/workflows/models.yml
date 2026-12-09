@@ -30,8 +30,8 @@ jobs:
     # Must match publish_platform in models/models.json (checked below).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
       - name: Resolve model release settings from models/models.json
@@ -76,7 +76,7 @@ jobs:
           ls -la staged
       - name: Verify every staged asset against models/models.json
         run: python scripts/verify_model_manifest.py staged
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: ${{ steps.model_release.outputs.tag }}
           name: Model weights (${{ steps.model_release.outputs.tag }})
