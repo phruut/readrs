@@ -40,6 +40,11 @@ PLATFORM_PATTERNS = {
         r"^plugins\.xml$",
     ],
     "macos": [
+        # The pinned openvino==2026.4.1 macOS arm64 wheel (the only macOS
+        # wheel published) carries `libopenvino_arm_cpu_plugin.so`: the CPU
+        # plugin keeps an ELF-style `.so` suffix on Mach-O, while the core
+        # libraries are versioned `.dylib`. Keep this pattern in sync with
+        # `ov_staging_names("macos")` in build-support/staging.rs.
         r"^libopenvino\.",
         r"^libopenvino_c\.",
         r"^libopenvino_ir_frontend\.",

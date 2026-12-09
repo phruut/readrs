@@ -158,6 +158,12 @@ pub(crate) fn strip_macho_signature_in(data: &mut Vec<u8>) -> Result<bool, Strin
     const LC_DYLIB_CODE_SIGN_DRS: u32 = 0x2b;
     const LC_LINKER_OPTIMIZATION_HINT: u32 = 0x2e;
     const LC_DYLD_CHAINED_FIXUPS: u32 = 0x34;
+    // Link-edit data commands whose (dataoff, datasize) must stay before the
+    // signature start, or truncation would silently corrupt them (C37). The
+    // match masks LC_REQ_DYLD, so the trie constant is 0x33 for raw 0x80000033.
+    const LC_TWOLEVEL_HINTS: u32 = 0x16;
+    const LC_SEGMENT_SPLIT_INFO: u32 = 0x1e;
+    const LC_DYLD_EXPORTS_TRIE: u32 = 0x33;
 
     fn word(data: &[u8], at: usize) -> Result<u32, String> {
         data.get(at..at + 4)
@@ -239,7 +245,10 @@ pub(crate) fn strip_macho_signature_in(data: &mut Vec<u8>) -> Result<bool, Strin
             | LC_DATA_IN_CODE
             | LC_DYLIB_CODE_SIGN_DRS
             | LC_LINKER_OPTIMIZATION_HINT
-            | LC_DYLD_CHAINED_FIXUPS => {
+            | LC_DYLD_CHAINED_FIXUPS
+            | LC_TWOLEVEL_HINTS
+            | LC_SEGMENT_SPLIT_INFO
+            | LC_DYLD_EXPORTS_TRIE => {
                 let start = u64::from(word(data, off + 8)?);
                 if start > 0 {
                     content_end = content_end.max(start + u64::from(word(data, off + 12)?));
@@ -321,6 +330,69 @@ pub(crate) fn strip_macho_signature_in(data: &mut Vec<u8>) -> Result<bool, Strin
     Ok(true)
 }
 
+/// Run `otool -L` on `path`. On macOS OV the rpath proof is mandatory: a dylib
+/// with absolute build-machine dependencies would ship in a wheel that fails
+/// to load after install. Missing or failing `otool` is a fatal build error,
+/// never a warning (audit C8).
+pub(crate) fn otool_l(path: &Path) -> String {
+    otool_l_result(path, Command::new("otool").arg("-L").arg(path).output())
+}
+
+/// The result-handling half of `otool_l`. Taking the `Command` result as an
+/// argument makes the fatal behavior unit-testable with an injected missing
+/// or failing tool, with no macOS runner or PATH manipulation.
+pub(crate) fn otool_l_result(
+    path: &Path,
+    out: Result<std::process::Output, std::io::Error>,
+) -> String {
+    let out = out.unwrap_or_else(|e| {
+        panic!(
+            "openvino-backend: cannot run otool -L on {}: {e}; macOS OpenVINO vendoring needs \
+             otool (install the Xcode command line tools)",
+            path.display()
+        )
+    });
+    if !out.status.success() {
+        panic!(
+            "openvino-backend: otool -L failed on {} (status {:?}): {}; macOS OpenVINO \
+             vendoring cannot be verified",
+            path.display(),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Ordered rewrite list for one dylib: the file's own absolute install name
+/// is queued first as `@rpath/<staged_name>`, then references to staged
+/// siblings as `@loader_path/<name>`, deduplicated by old string. The install
+/// name wins a collision: `rewrite_macho_dylib_names_in` applies the first
+/// matching rewrite, so a `@loader_path` entry queued first would shadow it
+/// (audit C37).
+pub(crate) fn dylib_rewrites(
+    deps: &[String],
+    install_name: Option<String>,
+    staged_name: &str,
+    target_os: &str,
+) -> Vec<(String, String)> {
+    let mut rewrites: Vec<(String, String)> = Vec::new();
+    if let Some(id) = install_name.filter(|id| id.starts_with('/')) {
+        rewrites.push((id, format!("@rpath/{staged_name}")));
+    }
+    for dep in deps {
+        let dep = dep.trim();
+        if dep.is_empty() || dep.starts_with("@rpath/") || dep.starts_with("@loader_path/") {
+            continue;
+        }
+        let base = library_basename(dep);
+        if is_vendored_ov_lib(target_os, base) && !rewrites.iter().any(|(old, _)| old == dep) {
+            rewrites.push((dep.to_string(), format!("@loader_path/{base}")));
+        }
+    }
+    rewrites
+}
+
 /// Rewrite macOS dylib metadata so the vendored runtime is relocatable: a
 /// dependency on a staged sibling that records an absolute build-machine path
 /// (the pinned pip wheel ships e.g. `libtbbbind` referencing Homebrew's
@@ -335,36 +407,21 @@ pub(crate) fn strip_macho_signature_in(data: &mut Vec<u8>) -> Result<bool, Strin
 pub(crate) fn patch_macos_deps(dest: &Path, staged: &[(String, String)], target_os: &str) {
     for (_, staged_name) in staged {
         let path = dest.join(staged_name);
-        let Ok(out) = Command::new("otool").arg("-L").arg(&path).output() else {
-            println!(
-                "cargo:warning=openvino-backend: otool unavailable; cannot rewrite macOS \
-                 dependency paths (the rpath verification below will report)"
-            );
-            return;
-        };
-        if !out.status.success() {
-            println!(
-                "cargo:warning=openvino-backend: otool -L failed on {} (status {:?})",
-                path.display(),
-                out.status.code()
-            );
-            continue;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut rewrites: Vec<(String, String)> = Vec::new();
-        for line in text.lines().skip(1) {
-            let dep = line.trim().split(" (").next().unwrap_or("").trim();
-            if dep.is_empty() || dep.starts_with("@rpath/") || dep.starts_with("@loader_path/") {
-                continue;
-            }
-            let base = library_basename(dep);
-            if is_vendored_ov_lib(target_os, base) && !rewrites.iter().any(|(old, _)| old == dep) {
-                rewrites.push((dep.to_string(), format!("@loader_path/{base}")));
-            }
-        }
-        if let Some(id) = recorded_library_name(&path, target_os).filter(|id| id.starts_with('/')) {
-            rewrites.push((id, format!("@rpath/{staged_name}")));
-        }
+        let text = otool_l(&path);
+        let deps: Vec<String> = text
+            .lines()
+            .skip(1)
+            .map(|line| {
+                line.trim()
+                    .split(" (")
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        let install_name = recorded_library_name(&path, target_os).filter(|id| id.starts_with('/'));
+        let rewrites = dylib_rewrites(&deps, install_name, staged_name, target_os);
         if rewrites.is_empty() {
             continue;
         }
@@ -420,7 +477,6 @@ pub(crate) fn patch_macos_deps(dest: &Path, staged: &[(String, String)], target_
 /// post-condition proof of the rewrite; signature issues are left to the CI
 /// import test and its crash diagnostics.
 pub(crate) fn verify_macos_vendoring(dest: &Path, staged: &[(String, String)], target_os: &str) {
-    let mut otool_missing = false;
     for (_, staged_name) in staged {
         let path = dest.join(staged_name);
         if let Some(id) = recorded_library_name(&path, target_os) {
@@ -432,36 +488,18 @@ pub(crate) fn verify_macos_vendoring(dest: &Path, staged: &[(String, String)], t
                 );
             }
         }
-        match Command::new("otool").arg("-L").arg(&path).output() {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines().skip(1) {
-                    let dep = line.trim().split(" (").next().unwrap_or("").trim();
-                    if dep.is_empty() || !is_vendored_ov_lib(target_os, library_basename(dep)) {
-                        continue;
-                    }
-                    if !(dep.starts_with("@rpath/") || dep.starts_with("@loader_path/")) {
-                        panic!(
-                            "openvino-backend: {} references {dep:?}; vendored sibling libs must \
-                             resolve via @rpath/@loader_path",
-                            path.display()
-                        );
-                    }
-                }
+        let text = otool_l(&path);
+        for line in text.lines().skip(1) {
+            let dep = line.trim().split(" (").next().unwrap_or("").trim();
+            if dep.is_empty() || !is_vendored_ov_lib(target_os, library_basename(dep)) {
+                continue;
             }
-            Ok(out) => println!(
-                "cargo:warning=openvino-backend: otool -L failed on {} (status {:?})",
-                path.display(),
-                out.status.code()
-            ),
-            Err(_) => {
-                if !otool_missing {
-                    otool_missing = true;
-                    println!(
-                        "cargo:warning=openvino-backend: otool unavailable; skipping macOS rpath \
-                         verification"
-                    );
-                }
+            if !(dep.starts_with("@rpath/") || dep.starts_with("@loader_path/")) {
+                panic!(
+                    "openvino-backend: {} references {dep:?}; vendored sibling libs must \
+                     resolve via @rpath/@loader_path",
+                    path.display()
+                );
             }
         }
     }
@@ -526,6 +564,13 @@ mod tests {
         p[0..4].copy_from_slice(&dataoff.to_le_bytes());
         p[4..8].copy_from_slice(&datasize.to_le_bytes());
         lc(0x1d, &p)
+    }
+
+    fn data_command(cmd: u32, dataoff: u32, datasize: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 8];
+        p[0..4].copy_from_slice(&dataoff.to_le_bytes());
+        p[4..8].copy_from_slice(&datasize.to_le_bytes());
+        lc(cmd, &p)
     }
 
     /// Mach-O with the given load commands plus zero fill to `len` bytes.
@@ -684,5 +729,82 @@ mod tests {
         let mut out = macho_with(&data, 0x130);
         let err = strip_macho_signature_in(&mut out).unwrap_err();
         assert!(err.contains("past end of file"), "{err}");
+    }
+
+    #[test]
+    fn dylib_rewrites_put_own_install_name_first_and_dedupe() {
+        let old = "/usr/local/lib/libhwloc.dylib";
+        let deps = vec![
+            old.to_string(),
+            "/usr/local/lib/libtbb.12.dylib".to_string(),
+            "@rpath/libopenvino.dylib".to_string(),
+        ];
+        let rewrites = dylib_rewrites(&deps, Some(old.to_string()), "libopenvino.dylib", "macos");
+        assert_eq!(
+            rewrites,
+            vec![
+                (old.to_string(), "@rpath/libopenvino.dylib".to_string()),
+                (
+                    "/usr/local/lib/libtbb.12.dylib".to_string(),
+                    "@loader_path/libtbb.12.dylib".to_string()
+                ),
+            ],
+            "install name is first; the identical dependency is deduped"
+        );
+        // The first matching rewrite wins in the in-memory editor, so the
+        // @rpath entry must be the one applied to the shared old string.
+        let mut data = thin_macho(&[(0xc, old)]);
+        let applied = rewrite_macho_dylib_names_in(&mut data, &rewrites).unwrap();
+        assert_eq!(applied, vec![format!("{old} -> @rpath/libopenvino.dylib")]);
+    }
+
+    #[test]
+    fn otool_failure_is_fatal() {
+        fn panic_text(err: Box<dyn std::any::Any + Send>) -> String {
+            if let Some(s) = err.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = err.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_string()
+            }
+        }
+        let path = Path::new("libopenvino.dylib");
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "otool not found");
+        let err = panic_text(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                otool_l_result(path, Err(missing))
+            }))
+            .unwrap_err(),
+        );
+        assert!(err.contains("otool"), "{err}");
+        let failed = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit 1"]).output().unwrap()
+        } else {
+            Command::new("sh").args(["-c", "exit 1"]).output().unwrap()
+        };
+        let err = panic_text(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                otool_l_result(path, Ok(failed))
+            }))
+            .unwrap_err(),
+        );
+        assert!(err.contains("otool -L failed"), "{err}");
+    }
+
+    #[test]
+    fn strip_refuses_new_linkedit_commands_inside_signature() {
+        // LC_DYLD_EXPORTS_TRIE is raw 0x80000033; the parser masks LC_REQ_DYLD.
+        for cmd in [0x8000_0033u32, 0x1e, 0x16] {
+            let commands = [
+                segment_command("__LINKEDIT", 0x100, 0xc0),
+                symtab_command(0x100, 1, 0x110, 4),
+                data_command(cmd, 0x118, 0x20),
+                data_command(0x1d, 0x120, 0x10),
+            ];
+            let mut out = macho_with(&commands, 0x140);
+            let err = strip_macho_signature_in(&mut out).unwrap_err();
+            assert!(err.contains("inside the signature"), "cmd {cmd:#x}: {err}");
+        }
     }
 }

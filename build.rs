@@ -5,9 +5,24 @@
 #[path = "build-support/mod.rs"]
 mod build_support;
 
+use std::path::Path;
+
 use build_support::staging::{prune_ov_staging, stage_ov_libs};
 
 fn main() {
+    // C27: bundled weights are ORT-only and live in the git repo; the sdist
+    // ships only character dictionaries. Fail with a tailored message
+    // instead of a raw include_bytes! error or a silently unbundled build.
+    let bundled_sizes = build_support::staging::active_bundled_sizes();
+    if let Some(message) = build_support::staging::bundled_weights_error(
+        &bundled_sizes,
+        std::env::var("CARGO_FEATURE_ORT_BACKEND").is_ok(),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("models")
+            .as_path(),
+    ) {
+        panic!("readrs build: {message}");
+    }
     println!("cargo:rerun-if-env-changed=ORT_CXX_STDLIB");
     // On Linux wheel builds we statically link the C++ runtime (libstdc++) so the
     // wheel doesn't depend on the host's libstdc++.so.6 version: built on a newer
