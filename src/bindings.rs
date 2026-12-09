@@ -1,8 +1,8 @@
 //! Python bindings: the `OcrEngine` class and module-level functions.
 
 use crate::engine::{
-    default_backend, default_engine, new_engine, run_det, run_ocr, run_ocr_batch, run_rec,
-    BackendEngine,
+    default_backend, default_engine, lock_engine, new_engine, run_det, run_ocr, run_ocr_batch,
+    run_rec, BackendEngine, MAX_REC_BATCH, MAX_THREADS,
 };
 use crate::input::{
     extract_input, image_to_pyarray, parse_colorspace, prepare_raw, Prepared, RawInput,
@@ -23,6 +23,19 @@ pub(crate) type RawResult = (
     String,
     Vec<(usize, [i32; 2], [i32; 2], String, f32)>,
 );
+
+/// Accept a signed integer at the pyo3 boundary for an unsigned option and
+/// reject negatives as `ValueError` (pyo3 would otherwise raise `OverflowError`
+/// while converting to `usize`).
+fn opt_usize(name: &str, value: Option<i64>) -> PyResult<Option<usize>> {
+    match value {
+        Some(v) if v < 0 => Err(PyValueError::new_err(format!(
+            "{name} must be non-negative; got {v}"
+        ))),
+        Some(v) => Ok(Some(v as usize)),
+        None => Ok(None),
+    }
+}
 
 fn build_dict<'py>(py: Python<'py>, raw: RawResult) -> PyResult<Bound<'py, PyDict>> {
     let (text, structured, items) = raw;
@@ -101,29 +114,30 @@ impl OcrEngine {
     fn new(
         py: Python<'_>,
         model_size: &str,
-        threads: Option<usize>,
-        rec_batch: Option<usize>,
+        threads: Option<i64>,
+        rec_batch: Option<i64>,
         det_max_side: Option<i64>,
         det_model_size: Option<&str>,
         rec_model_size: Option<&str>,
         model_dir: Option<&str>,
         cache_dir: Option<&str>,
         det_min_side: Option<i64>,
-        rec_min_width: Option<usize>,
+        rec_min_width: Option<i64>,
         det_thresh: Option<f32>,
         det_box_thresh: Option<f32>,
         det_unclip_ratio: Option<f64>,
-        det_max_candidates: Option<usize>,
+        det_max_candidates: Option<i64>,
         text_score: Option<f32>,
         det_use_dilation: Option<bool>,
         backend: Option<&str>,
     ) -> PyResult<Self> {
         // Model construction and downloads run without holding the GIL.
-        let backend_static: &'static str = match backend {
-            Some("ov") => "ov",
-            Some(_) => "ort",
-            None => default_backend(),
-        };
+        // Negative unsigned options are rejected here as ValueError before
+        // pyo3 tries (and fails) to convert them to usize.
+        let threads = opt_usize("threads", threads)?;
+        let rec_batch = opt_usize("rec_batch", rec_batch)?;
+        let rec_min_width = opt_usize("rec_min_width", rec_min_width)?;
+        let det_max_candidates = opt_usize("det_max_candidates", det_max_candidates)?;
         let backend: &str = match backend {
             Some(name) => name,
             None => default_backend(),
@@ -133,8 +147,8 @@ impl OcrEngine {
         let rec_size = rec_model_size.map(str::to_string);
         let dir = model_dir.map(str::to_string);
         let cache = cache_dir.map(str::to_string);
-        let (engine, det_source, rec_source, resolved_dir, resolved_cache) =
-            py.allow_threads(|| {
+        let (engine, backend, det_source, rec_source, resolved_dir, resolved_cache) = py
+            .allow_threads(|| {
                 new_engine(
                     backend,
                     &size,
@@ -157,7 +171,7 @@ impl OcrEngine {
             })?;
         Ok(Self {
             inner: Mutex::new(engine),
-            backend: backend_static,
+            backend,
             det_source,
             rec_source,
             model_dir: resolved_dir,
@@ -243,7 +257,6 @@ impl OcrEngine {
     /// Find text boxes without reading; only detection runs per call, but the
     /// engine still resolves both detection and recognition weights at
     /// construction.
-    /// Mix model sizes in one engine with det_model_size/rec_model_size.
     #[pyo3(signature = (image, colorspace="rgb", auto_orient=true))]
     fn det<'py>(
         &self,
@@ -273,10 +286,7 @@ impl OcrEngine {
     fn config<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let (settings, det_settings, models) = py
             .allow_threads(|| {
-                self.inner
-                    .lock()
-                    .map(|e| (e.settings(), e.det_settings(), e.model_names()))
-                    .map_err(|e| e.to_string())
+                lock_engine(&self.inner).map(|e| (e.settings(), e.det_settings(), e.model_names()))
             })
             .map_err(PyRuntimeError::new_err)?;
         let out = PyDict::new(py);
@@ -284,6 +294,8 @@ impl OcrEngine {
             out.set_item(key, value)?;
         }
         out.set_item("backend", self.backend)?;
+        out.set_item("max_threads", MAX_THREADS)?;
+        out.set_item("max_rec_batch", MAX_REC_BATCH)?;
         #[cfg(feature = "openvino-backend")]
         if self.backend == "ov" {
             out.set_item("ov_runtime", ov_backend::runtime_version())?;
@@ -410,7 +422,7 @@ impl OcrEngine {
         let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
         let out = py
             .allow_threads(|| {
-                let workers = self.inner.lock().map_err(|e| e.to_string())?.workers();
+                let workers = lock_engine(&self.inner)?.workers();
                 workers.install(|| prepare_raw(&raw, opts, return_array))
             })
             .map_err(PyRuntimeError::new_err)?;
@@ -440,10 +452,12 @@ pub(crate) fn py_ocr_batch<'py>(
     if batch_size == 0 {
         return Err(PyValueError::new_err("batch_size must be positive"));
     }
+    // Validate options even when there are no images, matching the engine
+    // method's contract (an invalid colorspace must never be silently accepted).
+    let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
     if images.is_empty() {
         return Ok(Vec::new());
     }
-    let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
     let opts = preprocess::PreOpts {
         resize,
         denoise,

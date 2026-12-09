@@ -21,7 +21,23 @@ use crate::weights::{cache_root, check_size, resolve_cache_dir, resolve_model_di
 use crate::weights::{resolve_det, resolve_rec};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+/// Hard caps for user-supplied resource budgets. Constructor values above
+/// these fail with `ValueError`; env values warn and clamp instead.
+pub(crate) const MAX_THREADS: usize = 1024;
+pub(crate) const MAX_REC_BATCH: usize = 256;
+
+/// Construction result: engine, validated backend label, detection source,
+/// recognition source, resolved model dir, resolved cache dir.
+pub(crate) type EngineParts = (
+    BackendEngine,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<String>,
+    String,
+);
 
 /// Inference backend behind an engine. One backend is compiled per released
 /// wheel: ORT in the default wheel, OpenVINO in the `readrs-openvino`
@@ -117,16 +133,51 @@ impl BackendEngine {
     }
 }
 
-pub(crate) fn env_usize(name: &str) -> Option<usize> {
-    std::env::var(name)
-        .ok()?
-        .parse::<usize>()
-        .ok()
-        .filter(|&n| n > 0)
+/// One parser for every typed env value: a missing variable is silent, an
+/// unparseable value warns once and falls back to the caller's default.
+pub(crate) fn env_parsed<T: std::str::FromStr>(name: &str) -> Option<T> {
+    let raw = std::env::var(name).ok()?;
+    match raw.parse::<T>() {
+        Ok(v) => Some(v),
+        Err(_) => {
+            eprintln!("[readrs] ignoring {name}={raw:?}: invalid value");
+            None
+        }
+    }
 }
 
+/// Positive `usize` env: zero is rejected with a warning so it can never
+/// silently become a default without the user noticing.
+pub(crate) fn env_usize(name: &str) -> Option<usize> {
+    match env_parsed::<usize>(name) {
+        Some(0) => {
+            eprintln!("[readrs] ignoring {name}=0: must be positive; using default");
+            None
+        }
+        other => other,
+    }
+}
+
+/// Float env: a parse failure warns instead of silently using the default.
 fn env_float(name: &str) -> Option<f64> {
-    std::env::var(name).ok()?.parse::<f64>().ok()
+    env_parsed::<f64>(name)
+}
+
+/// Signed env (`OCR_DET_MIN_SIDE`); range validation belongs to the caller.
+pub(crate) fn env_i64(name: &str) -> Option<i64> {
+    env_parsed::<i64>(name)
+}
+
+/// Bounded env value for a capped setting: zero is rejected with a warning,
+/// a value above `cap` warns and clamps to `cap`.
+pub(crate) fn env_usize_capped(name: &str, cap: usize) -> Option<usize> {
+    match env_usize(name) {
+        Some(v) if v > cap => {
+            eprintln!("[readrs] {name}={v} exceeds cap {cap}; using {cap}");
+            Some(cap)
+        }
+        other => other,
+    }
 }
 
 /// Canonical spellings only: `1`/`true`/`0`/`false` (case-insensitive).
@@ -149,6 +200,34 @@ pub(crate) fn env_bool(name: &str) -> Option<bool> {
             None
         }
     }
+}
+
+/// Debug output is a strict boolean: `0`/`false` off, `1`/`true` on, and any
+/// other value warns and stays off. Read per call so an env change (including
+/// a test's `monkeypatch.setenv`) takes effect immediately.
+pub(crate) fn debug_enabled() -> bool {
+    env_bool("OCR_DEBUG").unwrap_or(false)
+}
+
+/// Map a backend string to exactly one canonical label. The returned value is
+/// the single source of truth for `OcrEngine.backend` and `config["backend"]`.
+pub(crate) fn validate_backend(backend: &str) -> PyResult<&'static str> {
+    match backend {
+        "ort" => Ok("ort"),
+        "ov" => Ok("ov"),
+        other => Err(PyValueError::new_err(format!(
+            "unknown backend {other:?}; expected 'ort' or 'ov'"
+        ))),
+    }
+}
+
+/// The one lock entry point for an engine mutex. A panic while the lock is
+/// held poisons it permanently; fail with an actionable message instead of
+/// leaking the raw `PoisonError` on every later call.
+pub(crate) fn lock_engine<T>(engine: &Mutex<T>) -> Result<MutexGuard<'_, T>, String> {
+    engine.lock().map_err(|_| {
+        "the OCR engine is poisoned by an earlier panic; recreate the engine".to_string()
+    })
 }
 
 /// Backend used when the caller passes none: the wheel's compiled runtime.
@@ -182,13 +261,7 @@ pub(crate) fn new_engine(
     det_max_candidates: Option<usize>,
     text_score: Option<f32>,
     det_use_dilation: Option<bool>,
-) -> PyResult<(
-    BackendEngine,
-    &'static str,
-    &'static str,
-    Option<String>,
-    String,
-)> {
+) -> PyResult<EngineParts> {
     // sizes first: a bad model_size must fail even when both per-side sizes
     // override it, and every knob is validated before any cache/download work
     check_size(model_size)?;
@@ -196,16 +269,37 @@ pub(crate) fn new_engine(
     let rec_size = rec_model_size.unwrap_or(model_size);
     check_size(det_size)?;
     check_size(rec_size)?;
-    if threads == Some(0) || rec_batch == Some(0) {
-        return Err(PyValueError::new_err(
-            "threads and rec_batch must be positive",
-        ));
+    for (name, value, cap) in [
+        ("threads", threads, MAX_THREADS),
+        ("rec_batch", rec_batch, MAX_REC_BATCH),
+    ] {
+        match value {
+            Some(0) => return Err(PyValueError::new_err(format!("{name} must be positive"))),
+            Some(v) if v > cap => {
+                return Err(PyValueError::new_err(format!(
+                    "{name} must be at most {cap}; got {v}"
+                )))
+            }
+            _ => {}
+        }
     }
     if det_max_side.is_some_and(|v| v > 0 && v < 32) || det_min_side.is_some_and(|v| v < 0) {
         return Err(PyValueError::new_err(
             "det_max_side must be at least 32 (or <=0 for 4000); det_min_side must be nonnegative",
         ));
     }
+    // The env override for the detector floor is resolved exactly once here,
+    // with the same nonnegativity rule as the argument. An unusable value
+    // warns and falls back to the per-size default applied by set_input_limits.
+    let det_min_side = det_min_side.or_else(|| {
+        let v = env_i64("OCR_DET_MIN_SIDE")?;
+        if v < 0 {
+            eprintln!("[readrs] ignoring OCR_DET_MIN_SIDE={v}: must be nonnegative");
+            None
+        } else {
+            Some(v)
+        }
+    });
     // Short-label validation supports smaller tensors for tiny/small. Medium
     // retains the reference floor until it has equivalent coverage. The env
     // override gets the same range check as the argument (no silent clamp).
@@ -253,15 +347,7 @@ pub(crate) fn new_engine(
             "text_score must be between 0.0 and 1.0",
         ));
     }
-    let backend: &'static str = match backend {
-        "ort" => "ort",
-        "ov" => "ov",
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "unknown backend {other:?}; expected 'ort' or 'ov'"
-            )))
-        }
-    };
+    let backend = validate_backend(backend)?;
     let det_use_dilation = det_use_dilation
         .or_else(|| env_bool("OCR_DET_USE_DILATION"))
         .unwrap_or(false);
@@ -277,8 +363,9 @@ pub(crate) fn new_engine(
         ));
     }
     let t = threads
-        .or_else(|| env_usize("OCR_THREADS"))
-        .unwrap_or_else(hardware::physical_cores)
+        .unwrap_or_else(|| {
+            env_usize_capped("OCR_THREADS", MAX_THREADS).unwrap_or_else(hardware::physical_cores)
+        })
         .max(1);
     let dir = resolve_model_dir(model_dir);
     let cache = cache_root(resolve_cache_dir(cache_dir).as_deref())?;
@@ -331,7 +418,9 @@ pub(crate) fn new_engine(
     {
         let (det_bytes, det_source) = resolve_det(det_size, dir.as_deref(), cache.as_path())?;
         let (rec_bytes, dict, rec_source) = resolve_rec(rec_size, dir.as_deref(), cache.as_path())?;
-        let rb = rec_batch.unwrap_or(ocr::DEFAULT_REC_BATCH);
+        let rb = rec_batch.unwrap_or_else(|| {
+            env_usize_capped("OCR_REC_BATCH", MAX_REC_BATCH).unwrap_or(ocr::DEFAULT_REC_BATCH)
+        });
         let mut engine = BackendEngine::Ort(
             Engine::from_memory(
                 det_size,
@@ -356,7 +445,7 @@ pub(crate) fn new_engine(
         engine.set_input_limits(det_min_side, Some(width));
         let dir_str = dir.map(|p| p.to_string_lossy().into_owned());
         let cache_str = cache.to_string_lossy().into_owned();
-        Ok((engine, det_source, rec_source, dir_str, cache_str))
+        Ok((engine, backend, det_source, rec_source, dir_str, cache_str))
     }
 }
 
@@ -383,13 +472,7 @@ fn new_ov_engine(
     det_use_dilation: bool,
     det_min_side: Option<i64>,
     rec_min_width: usize,
-) -> PyResult<(
-    BackendEngine,
-    &'static str,
-    &'static str,
-    Option<String>,
-    String,
-)> {
+) -> PyResult<EngineParts> {
     // Weights resolve local-first, then cache/download — same contract as
     // ONNX. Explicit `model_dir` beats `OV_IR_DIR` (constructor beats env),
     // which beats the `READRS_MODEL_DIR` fallback.
@@ -462,7 +545,7 @@ fn new_ov_engine(
     engine.set_input_limits(det_min_side, Some(rec_min_width));
     let dir_str = ir_dir.map(|d| d.to_string_lossy().into_owned());
     let cache_str = cache_root.to_string_lossy().into_owned();
-    Ok((engine, det_src, rec_src, dir_str, cache_str))
+    Ok((engine, "ov", det_src, rec_src, dir_str, cache_str))
 }
 
 /// IR release asset names mirror the ONNX ones, with IR extensions. Published
@@ -555,7 +638,7 @@ pub(crate) fn run_ocr(
     raw: &RawInput,
     opts: preprocess::PreOpts,
 ) -> Result<RawResult, String> {
-    let dbg = std::env::var("OCR_DEBUG").is_ok();
+    let dbg = debug_enabled();
     let t0 = std::time::Instant::now();
     let img = raw_to_image(raw)?;
     if dbg {
@@ -568,16 +651,16 @@ pub(crate) fn run_ocr(
     }
     // Preprocessing may resize/rotate the image; `transform` maps detected boxes
     // back to the ORIGINAL image coordinates so returned bounds stay aligned.
-    let workers = engine.lock().map_err(|e| e.to_string())?.workers();
+    let workers = lock_engine(engine)?.workers();
     let (img, transform) = workers.install(|| preprocess::preprocess(img, &opts));
-    let mut eng = engine.lock().map_err(|e| e.to_string())?;
+    let mut eng = lock_engine(engine)?;
     let res = eng.run(&img)?;
     drop(eng);
     Ok(finish_ocr(res, transform))
 }
 
 fn finish_ocr(res: Vec<ocr::OcrResult>, transform: preprocess::Transform) -> RawResult {
-    let dbg = std::env::var("OCR_DEBUG").is_ok();
+    let dbg = debug_enabled();
     let tl = std::time::Instant::now();
     // Text/layout run in the (straightened, scaled) preprocessed space.
     let (text, bounds) = layout::extract_text_and_bounds(&res);
@@ -616,7 +699,7 @@ pub(crate) fn run_ocr_batch(
     batch_size: usize,
 ) -> Result<Vec<RawResult>, String> {
     use rayon::prelude::*;
-    let workers = engine.lock().map_err(|e| e.to_string())?.workers();
+    let workers = lock_engine(engine)?.workers();
     let mut output = Vec::with_capacity(raws.len());
     for chunk in raws.chunks(batch_size) {
         let prepared: Result<Vec<_>, String> = workers.install(|| {
@@ -631,7 +714,7 @@ pub(crate) fn run_ocr_batch(
                 .collect()
         });
         let (imgs, transforms): (Vec<_>, Vec<_>) = prepared?.into_iter().unzip();
-        let results = engine.lock().map_err(|e| e.to_string())?.run_many(&imgs)?;
+        let results = lock_engine(engine)?.run_many(&imgs)?;
         output.extend(workers.install(|| {
             results
                 .into_par_iter()
@@ -652,14 +735,14 @@ pub(crate) fn run_rec(
     if raws.is_empty() {
         return Ok(Vec::new());
     }
-    let workers = engine.lock().map_err(|e| e.to_string())?.workers();
+    let workers = lock_engine(engine)?.workers();
     let imgs: Result<Vec<ImageRgb>, String> = workers.install(|| {
         raws.par_iter()
             .enumerate()
             .map(|(i, raw)| raw_to_image(raw).map_err(|e| format!("crop {i}: {e}")))
             .collect()
     });
-    engine.lock().map_err(|e| e.to_string())?.rec(&imgs?)
+    lock_engine(engine)?.rec(&imgs?)
 }
 
 /// Detect text boxes without recognizing; boxes are in source-image coordinates.
@@ -668,7 +751,7 @@ pub(crate) fn run_det(
     raw: &RawInput,
 ) -> Result<Vec<[i32; 4]>, String> {
     let img = raw_to_image(raw)?;
-    engine.lock().map_err(|e| e.to_string())?.det(&img)
+    lock_engine(engine)?.det(&img)
 }
 
 // ---- module-level convenience using a lazily-built default engine ----
@@ -730,5 +813,49 @@ mod tests {
         assert_eq!(combine_sources("local", "cached"), "cached");
         assert_eq!(combine_sources("cached", "downloaded"), "downloaded");
         assert_eq!(combine_sources("downloaded", "local"), "downloaded");
+    }
+
+    #[test]
+    fn backend_mapper_returns_one_canonical_label() {
+        assert_eq!(validate_backend("ort").unwrap(), "ort");
+        assert_eq!(validate_backend("ov").unwrap(), "ov");
+        assert!(validate_backend("bogus").is_err());
+        assert!(validate_backend("").is_err());
+    }
+
+    #[test]
+    fn env_parsers_warn_and_fall_back_on_bad_values() {
+        const NAME: &str = "READRS_TEST_ENV_PARSE";
+        std::env::set_var(NAME, "nope");
+        assert_eq!(env_parsed::<i64>(NAME), None);
+        std::env::set_var(NAME, "-7");
+        assert_eq!(env_parsed::<i64>(NAME), Some(-7));
+        std::env::remove_var(NAME);
+    }
+
+    #[test]
+    fn capped_env_rejects_zero_and_clamps_above_cap() {
+        const NAME: &str = "READRS_TEST_ENV_CAP";
+        std::env::set_var(NAME, "0");
+        assert_eq!(env_usize_capped(NAME, 4), None);
+        std::env::set_var(NAME, "9");
+        assert_eq!(env_usize_capped(NAME, 4), Some(4));
+        std::env::set_var(NAME, "3");
+        assert_eq!(env_usize_capped(NAME, 4), Some(3));
+        std::env::remove_var(NAME);
+    }
+
+    #[test]
+    fn poisoned_engine_lock_has_an_actionable_error() {
+        let lock = std::sync::Arc::new(Mutex::new(1u8));
+        let thief = lock.clone();
+        let join = std::thread::spawn(move || {
+            let _guard = thief.lock().unwrap();
+            panic!("simulated panic while holding the engine lock");
+        });
+        assert!(join.join().is_err());
+        let err = lock_engine(&lock).unwrap_err();
+        assert!(err.contains("poisoned by an earlier panic"), "{err}");
+        assert!(err.contains("recreate the engine"), "{err}");
     }
 }
