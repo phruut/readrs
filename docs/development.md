@@ -10,8 +10,9 @@ The pipeline faithfully mirrors PaddleOCR's lightweight path:
 1. **Detection**: resize (min-side 736, cap the longer side at
    `det_max_side` = 1600 by default vs PaddleOCR's 4000, round to x32),
    normalize (BGR mean/std), run the DB detector. Lower detector resolution
-   reduces work but can miss small text; recognition still crops from the
-   full-res image.
+   reduces work but can miss small text; recognition crops come from the
+   working image (the resized image when `resize=True`), and returned bounds
+   map back to the original input.
 2. **DB post-process**: threshold 0.2 (configurable via `det_thresh`),
    connected components, `minAreaRect`, box score `>= det_box_thresh`,
    `unclip` ratio 1.4, rescale to source coordinates.
@@ -43,10 +44,15 @@ maturin build --release        # produce a wheel in target/wheels/
 ```
 
 Add `--features bundled-tiny`, `bundled-small`, `bundled-medium`, or
-`bundled-all` to embed weights. The default wheel bundles nothing (code-only;
-sizes download on first use, see the README). Bundled builds need a git clone:
-the release source archive leaves out the `.onnx` weights and keeps only the
-small character dictionaries.
+`bundled-all` to embed weights. Bundled features require `ort-backend`: the
+OpenVINO backend uses IR files and cannot embed ONNX weights. The default wheel
+bundles nothing (code-only; sizes download on first use, see the README).
+Bundled builds need a git clone: the release source archive leaves out the
+`.onnx` weights and keeps only the small character dictionaries. `build.rs` now
+fails early with a tailored message if a bundled feature is enabled without
+`ort-backend`, or if `models/{size}/det.onnx`/`rec.onnx` are missing (the sdist
+case); the message tells you to use a git clone or disable `bundled-*` and
+download weights at runtime.
 
 Requires a Rust toolchain. ONNX Runtime is fetched automatically by the `ort`
 crate at build time and bundled into the wheel (statically linked into the
@@ -57,19 +63,44 @@ extension on Windows).
 The OpenVINO wheel ships under a separate distribution name
 (`readrs-openvino`) with `backend="ov"`, so both wheels can coexist as
 release assets. It is built with `--no-default-features` (which drops the
-`ort-backend` default) and `--features openvino-backend`, with the OpenVINO
-native libs available at build time:
+`ort-backend` default) and `--features openvino-backend,pyo3/extension-module`,
+with the OpenVINO native libs available at build time. The
+`pyo3/extension-module` feature must be repeated on the command line: maturin
+ignores `pyproject.toml`'s feature list when `--features` is passed.
 
 ```bash
-# one-time: pip install "openvino==2026.4.1" libclang  (pins in CI: OV_VERSION)
-# then point the build at its libs (here: the pip layout):
-#   $env:OV_LIB_DIR='<python>/Lib/site-packages/openvino/libs'
-sed -i 's/^name = "readrs"$/name = "readrs-openvino"/' pyproject.toml
-maturin build --release --no-default-features --features openvino-backend
+# one-time: pip install "openvino==2026.4.1" libclang  (OV_VERSION pin in CI)
+# Linux/macOS (bash): point the build and bindgen at the pip-installed libs
+export OV_LIB_DIR=$(python -c "import sysconfig, os; print(os.path.join(sysconfig.get_paths()['purelib'], 'openvino', 'libs'))")
+export LIBCLANG_PATH=$(python -c "import sysconfig, os; print(os.path.join(sysconfig.get_paths()['purelib'], 'clang', 'native'))")
+# Windows PowerShell equivalents:
+#   $env:OV_LIB_DIR = python -c "import sysconfig, os; print(os.path.join(sysconfig.get_paths()['purelib'], 'openvino', 'libs'))"
+#   $env:LIBCLANG_PATH = python -c "import sysconfig, os; print(os.path.join(sysconfig.get_paths()['purelib'], 'clang', 'native'))"
+
+# rename the distribution with the same sed -i.bak form CI uses, then drop the backup
+sed -i.bak 's/^name = "readrs"$/name = "readrs-openvino"/' pyproject.toml
+rm -f pyproject.toml.bak
+# Windows PowerShell equivalent:
+#   (Get-Content pyproject.toml) -replace '^name = "readrs"$', 'name = "readrs-openvino"' | Set-Content pyproject.toml
+
+maturin build --release --locked --no-default-features --features openvino-backend,pyo3/extension-module
 ```
 
-(Windows dev shells: same rename via any string replace; CI uses bash on all
-platforms, so the `sed` line works there verbatim.)
+CI verifies the rename before building and removes the `.bak` file. On Linux it
+also symlinks the versioned `libopenvino*.so` files to `libopenvino.so` and
+`libopenvino_c.so` so `openvino-sys` can find them, and sets `LD_LIBRARY_PATH` to
+`OV_LIB_DIR`; macOS uses the equivalent `.dylib` symlinks. On Windows the linker
+finds `openvino.lib` via `PATH`, which CI adds alongside `OV_LIB_DIR` for
+`build.rs` vendoring. A local build with both backends enabled must repeat these
+steps; released wheels carry exactly one runtime.
+
+For macOS OV builds, `otool` must be on `PATH`: a missing or failing `otool -L`
+is now a fatal build error, because the `@rpath`/`@loader_path` vendoring proof
+cannot be downgraded to a warning. The pinned `openvino==2026.4.1` macOS arm64
+wheel ships its CPU plugin as `libopenvino_arm_cpu_plugin.so` (an ELF-style
+suffix, not `.dylib`), which is what staging and the wheel-runtime check look
+for. A green `macos-ov` run remains a release gate; it has not been run locally
+in this worktree.
 
 `build.rs` vendors the CPU-only OpenVINO runtime into the wheel, so the result
 installs anywhere with no extra setup. IR weights are converted from the
@@ -81,14 +112,26 @@ local A/B builds; released wheels carry exactly one runtime.
 ## Tests
 
 ```bash
-cargo test --release                 # Rust unit tests (geometry, resize, CTC)
-maturin develop --release            # then the Python integration tests:
+cargo fmt --check
+cargo clippy --release --locked --all-targets -- -D warnings
+cargo test --release --locked          # Rust unit tests (geometry, resize, CTC)
+ruff check tests benchmarks python scripts
+maturin develop --release              # then the Python integration tests:
 python -m pytest tests -q
 ```
 
+For the OpenVINO feature set, set `OV_LIB_DIR`/`LIBCLANG_PATH` as above and run
+the same gates with `--no-default-features --features openvino-backend`, for
+example `cargo test --release --locked --no-default-features --features
+openvino-backend` and the matching `cargo clippy ... --all-targets -- -D
+warnings`.
+
 `tests/build_support.rs` includes the build-script helpers from
 `build-support/` by path, so the Mach-O rewrite/strip tests run with
-`cargo test` (Cargo never compiles a build script's own tests).
+`cargo test` (Cargo never compiles a build script's own tests). The staging
+helpers also have tests through this target: same-length runtime files are
+overwritten, stale versioned files are pruned, `plugins.xml` is written and
+reused when identical, and both bundled-feature guard messages are checked.
 
 The tests cover geometry equivalence, fused resize/padding, recognition caps,
 known text, both small models, batch ordering and transforms, buffer reuse,

@@ -2,7 +2,8 @@
 
 readrs is published as prebuilt wheels on GitHub. There are no PyPI releases.
 Each release attaches the wheels. The model weights live in a separate pinned
-release, `models-v1`, and download on first use.
+release, `models-v1`, and download on first use. `models-v1` is immutable; see
+[Models release policy](#models-release-policy).
 
 ## Pick a wheel
 
@@ -32,6 +33,13 @@ Platform coverage:
 The `manylinux` tags are glibc floors: the x86-64 wheel needs glibc 2.34 or
 newer, and the arm64 wheel needs 2.28 or newer.
 
+On Windows, the OpenVINO wheel's native DLLs import `MSVCP140.dll` and
+`VCRUNTIME140*.dll`. CPython supplies `vcruntime140` but not `msvcp140`, so a
+clean machine may need the Visual C++ 2015-2022 redistributable installed
+first. This has not been checked on a clean Windows machine in this repository;
+treat the Windows OV wheel as needing that prerequisite until a clean-machine
+result is recorded.
+
 ## Install a release
 
 1. Open the [releases page](https://github.com/phruut/readrs/releases).
@@ -48,6 +56,13 @@ pip install <wheel-file>
 Both wheels are self-contained: no `onnxruntime` or `openvino` Python package,
 no `PATH` setup, no second install. ONNX Runtime is statically linked into the
 extension. The OpenVINO wheel carries its own CPU runtime beside the extension.
+The MIT license covers the readrs code; bundled runtimes and model weights have
+their own terms. See `THIRD_PARTY_LICENSES.md` for the notices.
+
+**Install exactly one readrs wheel per environment.** Both distributions ship
+the same `readrs` package, so installing the other wheel overwrites the
+extension and uninstalling either can break the installation. Uninstall one
+before installing the other.
 
 ## Which backend runs
 
@@ -83,10 +98,14 @@ reports the linked runtime.
 ## Models and offline use
 
 The code-only wheel downloads a model size on first use and caches it. Official
-downloads and cache hits are checked against a pinned SHA-256 before use. A
-custom `READRS_RELEASE_BASE` mirror must serve the official assets
-byte-for-byte; put custom weights in `model_dir` instead. Local `model_dir`
-files are trusted and never rewritten.
+downloads and cache hits are checked against a pinned SHA-256 before use, and
+each asset body is capped at 160 MiB. A custom `READRS_RELEASE_BASE` mirror must
+serve the official assets byte-for-byte; put custom weights in `model_dir`
+instead. Local `model_dir` files are trusted by design (no SHA-256 check) and
+never rewritten; a broken local file must be fixed or removed, not silently
+replaced by bundled or cached weights. The OpenVINO backend loads the verified
+download/cache bytes rather than re-reading the cache path; local `OV_IR_DIR`
+files keep the same trusted-by-design status.
 
 To stay fully offline, put the files in a local folder and pass `model_dir`, or
 set `READRS_MODEL_DIR`.
@@ -97,6 +116,14 @@ ONNX layout:
 {model_dir}/{tiny,small,medium}/det.onnx
 {model_dir}/{tiny,small,medium}/rec.onnx
 ```
+
+For custom ONNX weights, the ONNX Runtime backend expects the PP-OCR tensor
+contract: one input named `x` and one output named `fetch_name_0` per model.
+A custom export with exactly one unambiguous input/output name also works;
+the names are read from the ONNX Runtime session when the engine is created.
+Multiple differently named tensors without the contract names fail at
+construction with the observed names. The OpenVINO backend uses IR files and
+addresses model inputs by index, so tensor names do not apply there.
 
 OpenVINO layout:
 
@@ -118,9 +145,23 @@ so upgrades reuse the files. `engine.config` reports `det_source` and
 `rec_source` (`local`, `bundled`, `cached` or `downloaded`), the resolved
 `model_dir`, and the resolved `cache_dir`.
 
-To embed weights, build with `--features bundled-tiny`, `bundled-small`,
+### Models release policy
+
+`models-v1` is immutable: every released wheel verifies downloads against the
+SHA-256 table compiled into that wheel, so replacing an asset would break every
+existing wheel until a new library release ships a new table. Any weight change
+goes to a new tag (`models-v2`, then `models-v3`, ...): update the tag and all
+asset hashes in the same commit, publish the assets, then release a library
+version that carries the new manifest. Publish IR from Ubuntu with the pinned
+OpenVINO version (2026.4.1); Windows-local conversions produce different XML
+bytes (CRLF and edge ordering) and do not match the published hashes.
+
+Bundled weights are **ONNX Runtime only**: `bundled-*` requires the
+`ort-backend` feature, and the OpenVINO backend uses IR files instead. To embed
+weights, build with `--features bundled-tiny`, `bundled-small`,
 `bundled-medium` or `bundled-all` from a git clone. The release source archive
-leaves out the `.onnx` weights to keep it small. See
+(sdist) includes only the character dictionaries and leaves out the `.onnx`
+weights, so a bundled build from the sdist fails; a git clone is required. See
 [development.md](development.md#building-from-source).
 
 ## Upgrading from faster-paddle

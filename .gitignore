@@ -18,3 +18,13 @@ uv.lock
 # from OUT_DIR (see the pyproject include), so these are never committed.
 *.dll
 python/readrs/plugins.xml
+# local agent profiles are never committed (never use a blanket `git add -A`)
+AGENT_PROFILE*.md
+# macOS/OpenVINO build leftovers and local test artifacts.
+# CI writes IR into models/{size}/; /dist and /dist_* stay ignored for CI wheels.
+*.dylib
+python/readrs/*.dylib
+/dist-test/
+/wheel-tests.log
+/models/*/*.xml
+/models/*/*.bin
