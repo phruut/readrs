@@ -98,10 +98,14 @@ reports the linked runtime.
 ## Models and offline use
 
 The code-only wheel downloads a model size on first use and caches it. Official
-downloads and cache hits are checked against a pinned SHA-256 before use. A
-custom `READRS_RELEASE_BASE` mirror must serve the official assets
-byte-for-byte; put custom weights in `model_dir` instead. Local `model_dir`
-files are trusted and never rewritten.
+downloads and cache hits are checked against a pinned SHA-256 before use, and
+each asset body is capped at 160 MiB. A custom `READRS_RELEASE_BASE` mirror must
+serve the official assets byte-for-byte; put custom weights in `model_dir`
+instead. Local `model_dir` files are trusted by design (no SHA-256 check) and
+never rewritten; a broken local file must be fixed or removed, not silently
+replaced by bundled or cached weights. The OpenVINO backend loads the verified
+download/cache bytes rather than re-reading the cache path; local `OV_IR_DIR`
+files keep the same trusted-by-design status.
 
 To stay fully offline, put the files in a local folder and pass `model_dir`, or
 set `READRS_MODEL_DIR`.
@@ -112,6 +116,14 @@ ONNX layout:
 {model_dir}/{tiny,small,medium}/det.onnx
 {model_dir}/{tiny,small,medium}/rec.onnx
 ```
+
+For custom ONNX weights, the ONNX Runtime backend expects the PP-OCR tensor
+contract: one input named `x` and one output named `fetch_name_0` per model.
+A custom export with exactly one unambiguous input/output name also works;
+the names are read from the ONNX Runtime session when the engine is created.
+Multiple differently named tensors without the contract names fail at
+construction with the observed names. The OpenVINO backend uses IR files and
+addresses model inputs by index, so tensor names do not apply there.
 
 OpenVINO layout:
 

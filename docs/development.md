@@ -44,10 +44,15 @@ maturin build --release        # produce a wheel in target/wheels/
 ```
 
 Add `--features bundled-tiny`, `bundled-small`, `bundled-medium`, or
-`bundled-all` to embed weights. The default wheel bundles nothing (code-only;
-sizes download on first use, see the README). Bundled builds need a git clone:
-the release source archive leaves out the `.onnx` weights and keeps only the
-small character dictionaries.
+`bundled-all` to embed weights. Bundled features require `ort-backend`: the
+OpenVINO backend uses IR files and cannot embed ONNX weights. The default wheel
+bundles nothing (code-only; sizes download on first use, see the README).
+Bundled builds need a git clone: the release source archive leaves out the
+`.onnx` weights and keeps only the small character dictionaries. `build.rs` now
+fails early with a tailored message if a bundled feature is enabled without
+`ort-backend`, or if `models/{size}/det.onnx`/`rec.onnx` are missing (the sdist
+case); the message tells you to use a git clone or disable `bundled-*` and
+download weights at runtime.
 
 Requires a Rust toolchain. ONNX Runtime is fetched automatically by the `ort`
 crate at build time and bundled into the wheel (statically linked into the
@@ -72,9 +77,9 @@ export LIBCLANG_PATH=$(python -c "import sysconfig, os; print(os.path.join(sysco
 #   $env:OV_LIB_DIR = python -c "import sysconfig, os; print(os.path.join(sysconfig.get_paths()['purelib'], 'openvino', 'libs'))"
 #   $env:LIBCLANG_PATH = python -c "import sysconfig, os; print(os.path.join(sysconfig.get_paths()['purelib'], 'clang', 'native'))"
 
-# rename the distribution with the same sed -i.bak form CI uses
-# (CI removes pyproject.toml.bak after verifying the rename)
+# rename the distribution with the same sed -i.bak form CI uses, then drop the backup
 sed -i.bak 's/^name = "readrs"$/name = "readrs-openvino"/' pyproject.toml
+rm -f pyproject.toml.bak
 # Windows PowerShell equivalent:
 #   (Get-Content pyproject.toml) -replace '^name = "readrs"$', 'name = "readrs-openvino"' | Set-Content pyproject.toml
 
@@ -88,6 +93,14 @@ also symlinks the versioned `libopenvino*.so` files to `libopenvino.so` and
 finds `openvino.lib` via `PATH`, which CI adds alongside `OV_LIB_DIR` for
 `build.rs` vendoring. A local build with both backends enabled must repeat these
 steps; released wheels carry exactly one runtime.
+
+For macOS OV builds, `otool` must be on `PATH`: a missing or failing `otool -L`
+is now a fatal build error, because the `@rpath`/`@loader_path` vendoring proof
+cannot be downgraded to a warning. The pinned `openvino==2026.4.1` macOS arm64
+wheel ships its CPU plugin as `libopenvino_arm_cpu_plugin.so` (an ELF-style
+suffix, not `.dylib`), which is what staging and the wheel-runtime check look
+for. A green `macos-ov` run remains a release gate; it has not been run locally
+in this worktree.
 
 `build.rs` vendors the CPU-only OpenVINO runtime into the wheel, so the result
 installs anywhere with no extra setup. IR weights are converted from the
@@ -115,7 +128,10 @@ warnings`.
 
 `tests/build_support.rs` includes the build-script helpers from
 `build-support/` by path, so the Mach-O rewrite/strip tests run with
-`cargo test` (Cargo never compiles a build script's own tests).
+`cargo test` (Cargo never compiles a build script's own tests). The staging
+helpers also have tests through this target: same-length runtime files are
+overwritten, stale versioned files are pruned, `plugins.xml` is written and
+reused when identical, and both bundled-feature guard messages are checked.
 
 The tests cover geometry equivalence, fused resize/padding, recognition caps,
 known text, both small models, batch ordering and transforms, buffer reuse,

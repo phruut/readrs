@@ -32,11 +32,12 @@ recipes live in [usage.md](usage.md).
 `(H, W, 3)` RGB/BGR, `(H, W)` gray, or `(H, W, 4)` RGBA/BGRA
 (see [usage.md](usage.md#raw-pixel-input-numpy)).
 
-Encoded images are decoded with a 20,000 px per-side and 512 MiB allocation
-cap. The same 512 MiB cap also bounds the final decoded RGB buffer: the expected
-RGB byte count is checked before the image is expanded, so an oversized or
-crafted header fails with a clear error before either the decoder buffer or the
-final RGB buffer is allocated.
+Encoded images are decoded with a 20,000 px per-side limit and a 512 MiB cap
+on both decoder allocation and the final RGB8 buffer, so an oversized or
+crafted header fails before the large pixel buffer is allocated. A source that
+decodes under 512 MiB but needs more than 512 MiB as RGB8 is rejected with a
+`RuntimeError` that states the required size in GiB and the cap; resize or crop
+the source first. NumPy array input is not subject to the decoder caps.
 
 `ocr_base64` accepts the standard base64 alphabet with `=` padding only: no
 whitespace, no URL-safe alphabet, and no `data:image/...;base64,` URI prefix.
@@ -116,6 +117,13 @@ OcrEngine(
 Out-of-range values (or an unknown `model_size`/`backend`) raise `ValueError`;
 validation happens before any weight lookup or download.
 
+Custom ONNX (`ort`) weights must expose the PP-OCR input/output names `x` /
+`fetch_name_0`, or a single unambiguous input and output name; ambiguous names
+raise `RuntimeError` at construction. Detector outputs must have positive
+height and width, and recognizer output batch must equal the number of crops
+(1 for the `ov` backend). OpenVINO addresses inputs by index, so its tensor
+names are not used.
+
 ## Environment overrides
 
 Read once at engine construction. Constructor arguments take precedence over
@@ -153,8 +161,8 @@ default applies.
 | `OV_NUM_STREAMS` | OpenVINO streams for the compiled models (OV builds; default 1 for the detector and `min(pool, 4)` for recognition) |
 | `READRS_MODEL_DIR` | default `model_dir` |
 | `READRS_CACHE_DIR` | default `cache_dir` |
-| `READRS_RELEASE_BASE` | download base URL (local mirror). Assets are fetched from `{base}/{models tag}/{asset}` (default tag `models-v1`), e.g. `ppocrv6_tiny_det.onnx` or `ppocrv6_tiny_det.xml`; a trailing `/` is ignored. Mirrors must serve the official assets byte-for-byte; downloads and cache hits are SHA-256 verified. |
-| `OV_IR_DIR` | IR weight directory for `backend="ov"` (an explicit `model_dir` argument wins over it) |
+| `READRS_RELEASE_BASE` | download base URL (local mirror). Assets are fetched from `{base}/{models tag}/{asset}` (default tag `models-v1`), e.g. `ppocrv6_tiny_det.onnx` or `ppocrv6_tiny_det.xml`; a trailing `/` is ignored. Mirrors must serve the official assets byte-for-byte; downloads and cache hits are SHA-256 verified. Each asset body is capped at 160 MiB: an announced or streamed body above the cap is rejected before verification or cache write. |
+| `OV_IR_DIR` | IR weight directory for `backend="ov"` (an explicit `model_dir` argument wins over it). Downloaded and cached IR bytes are SHA-256 verified and loaded directly from the verified bytes; local `model_dir`/`OV_IR_DIR` files are trusted by design and are not checksum-pinned. |
 
 ## Parallelism
 
