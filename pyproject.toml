@@ -8,7 +8,19 @@ version = "2.0.0"
 description = "readrs: fast CPU OCR for PaddleOCR PP-OCRv6 tiny/small/medium, with ONNX Runtime or OpenVINO inference, hardware-aware scheduling and multi-image recognition."
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "MIT" }
+license = "MIT"
+# PEP 639 (full support in the pinned maturin 1.15): these paths are copied into
+# each wheel's *.dist-info/licenses/ and into the sdist. THIRD_PARTY_LICENSES.md
+# is the index; the full upstream texts live under licenses/.
+license-files = [
+    "LICENSE",
+    "THIRD_PARTY_LICENSES.md",
+    "licenses/ONNXRuntime-LICENSE.txt",
+    "licenses/OpenVINO-LICENSE.txt",
+    "licenses/TBB-LICENSE.txt",
+    "licenses/hwloc-LICENSE.txt",
+    "licenses/PaddleOCR-LICENSE.txt",
+]
 authors = [{ name = "phruut", email = "102803247+phruut@users.noreply.github.com" }]
 keywords = ["ocr", "readrs", "paddleocr", "ppocr", "onnx", "onnxruntime", "rust", "cpu", "text-recognition"]
 classifiers = [
