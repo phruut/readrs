@@ -86,6 +86,10 @@ maturin develop --release            # then the Python integration tests:
 python -m pytest tests -q
 ```
 
+`tests/build_support.rs` includes the build-script helpers from
+`build-support/` by path, so the Mach-O rewrite/strip tests run with
+`cargo test` (Cargo never compiles a build script's own tests).
+
 The tests cover geometry equivalence, fused resize/padding, recognition caps,
 known text, both small models, batch ordering and transforms, buffer reuse,
 concurrent calls, error recovery, CPU affinity/budgets, detection knobs, and

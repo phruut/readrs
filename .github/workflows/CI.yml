@@ -45,13 +45,9 @@ jobs:
           python-version: "3.11"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # Includes tests/build_support.rs, which compiles the build script's
+      # Mach-O rewrite/strip helpers from build-support/ (audit T3).
       - run: cargo test --release --locked
-      # `cargo test` skips build-script tests; the Mach-O rewrite/strip code in
-      # build.rs only runs on macOS OV wheels, so pin it here (audit T3).
-      - name: Test the build script's Mach-O helpers
-        run: |
-          rustc --edition 2021 --test build.rs -o build-rs-tests
-          ./build-rs-tests
       - run: python -m pip install maturin pytest pillow numpy
       # Self-contained test wheel: bundles every size so the suite stays
       # offline and never depends on release assets. The platform jobs below
