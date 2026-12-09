@@ -18,6 +18,12 @@ on:
       - "docs/**"
       - ".research/**"
   workflow_dispatch:
+  schedule:
+    # Weekly verification of the published model-weight assets (C11/C31).
+    # The tag-only download checks prove names resolve; this job re-hashes the
+    # live assets against the manifest so a bad upload or stale pin is caught
+    # without waiting for a release tag.
+    - cron: "17 6 * * 1"
 
 # Serialize runs that share a ref so duplicate tag pushes don't race the
 # release upload.
@@ -65,6 +71,7 @@ jobs:
   version-check:
     name: Manifest versions agree
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - name: Check Cargo.toml, pyproject.toml and (on tags) the git tag
@@ -100,13 +107,14 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --release --locked -- -D warnings
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: python -m pip install "ruff==0.16.3"
-      - run: ruff check tests benchmarks python
+      - run: ruff check tests benchmarks python scripts
 
   linux:
     if: github.event_name != 'push' || github.ref_type == 'tag'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -155,7 +163,7 @@ jobs:
             exit 1
           fi
           cat wheel-tests.log
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-linux-${{ matrix.target }}
           path: dist
@@ -205,6 +213,11 @@ jobs:
           args: --release --locked --no-default-features --features openvino-backend,pyo3/extension-module --auditwheel skip --out dist
           sccache: "true"
           manylinux: "2_34"
+          # TAG-TIME GATE (C31): `--auditwheel skip` leaves the manylinux_2_34
+          # claim in docs/install.md unverified. Inspect a CI artifact's WHEEL
+          # tag and assert manylinux_2_34 before tagging v2.0.0; this cannot be
+          # checked on the Windows dev machine. Recorded as unverified in the
+          # T10 audit report, not claimed as a local gate.
           before-script-linux: |
             # The manylinux container's default `pip`/`python` predates
             # openvino>=2026 (PyPI needs >=3.10), so use the container's
@@ -250,7 +263,7 @@ jobs:
             exit 1
           fi
           cat wheel-tests.log
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-ov-linux-x86_64
           path: dist
@@ -280,7 +293,7 @@ jobs:
           ln -sf "$(ls "$OV_LIB_DIR"/libopenvino_c.so.* | head -n 1)" "$OV_LIB_DIR/libopenvino_c.so"
           export OV_LIB_DIR LIBCLANG_PATH
           export LD_LIBRARY_PATH="$OV_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          cargo clippy --release --locked --no-default-features --features openvino-backend -- -D warnings
+          cargo clippy --release --locked --no-default-features --features openvino-backend --all-targets -- -D warnings
           # The OV Rust unit tests (bucket selection, backend setup) only ran
           # locally before; the wheel suite does not exercise them (audit T2).
           cargo test --release --locked --no-default-features --features openvino-backend
@@ -288,6 +301,7 @@ jobs:
   windows:
     if: github.event_name != 'push' || github.ref_type == 'tag'
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       matrix:
         target: [x64]
@@ -320,7 +334,7 @@ jobs:
             exit 1
           fi
           cat wheel-tests.log
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-windows-${{ matrix.target }}
           path: dist
@@ -398,7 +412,7 @@ jobs:
             exit 1
           fi
           cat wheel-tests.log
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-ov-windows-${{ matrix.target }}
           path: dist
@@ -406,6 +420,7 @@ jobs:
   macos:
     if: github.event_name != 'push' || github.ref_type == 'tag'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       matrix:
         include:
@@ -439,7 +454,7 @@ jobs:
             exit 1
           fi
           cat wheel-tests.log
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-macos-${{ matrix.target }}
           path: dist
@@ -548,7 +563,7 @@ jobs:
           ls -lt ~/Library/Logs/DiagnosticReports/ 2>/dev/null | head -n 10 || echo "(no DiagnosticReports)"
           latest=$(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -n 1)
           if [ -n "$latest" ]; then echo "== $latest (first 600 lines)"; head -n 600 "$latest"; fi
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-ov-macos-${{ matrix.target }}
           path: dist
@@ -556,6 +571,7 @@ jobs:
   sdist:
     if: github.event_name != 'push' || github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - name: Build sdist
@@ -563,7 +579,7 @@ jobs:
         with:
           command: sdist
           args: --out dist
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-sdist
           path: dist
@@ -575,6 +591,7 @@ jobs:
   download-check:
     name: Check on-demand model download
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [version-check, linux]
     steps:
@@ -625,6 +642,7 @@ jobs:
   ov-download-check:
     name: Check on-demand IR download (OV wheel)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [version-check, linux-ov]
     steps:
@@ -655,6 +673,57 @@ jobs:
           r = eng.ocr(open('/tmp/ov-smoke.png', 'rb').read())
           print('ov download OK:', cfg['det_model_size'], cfg['det_source'], cfg['rec_source'], '| boxes:', len(r['bounds']))
           "
+
+  # Python 3.8 floor (C30 row 17): the abi3 wheel is built on 3.11 but must
+  # import and OCR on the oldest supported interpreter. The full suite stays on
+  # 3.11; this job only proves the floor is real.
+  python38:
+    name: Python 3.8 floor
+    if: github.event_name != 'push' || github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    needs: [linux]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: wheels-linux-x86_64
+          path: dist
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.8"
+      - name: Install abi3 wheel and OCR a tiny fixture
+        shell: bash
+        env:
+          OCR_THREADS: "2"
+          READRS_MODEL_DIR: ${{ github.workspace }}/models
+        run: |
+          python -m pip install pytest pillow numpy dist/*.whl
+          python -c "
+          import readrs
+          assert readrs.__version__ == '2.0.0', readrs.__version__
+          data = open('tests/fixtures/document.png', 'rb').read()
+          r = readrs.OcrEngine(model_size='tiny', threads=2).ocr(data)
+          assert r['text'] and r['bounds'], r
+          print('python 3.8 OK:', readrs.__version__, len(r['bounds']), 'boxes')
+          "
+
+  # Scheduled asset verification (C11/C31): the two download checks above stay
+  # tag-only, but a broken published asset must be caught without waiting for a
+  # tag. The script is added by the model-manifest task; this job pins the
+  # invocation so the schedule and the manifest cannot drift apart.
+  model-assets-check:
+    name: Verify published model assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Re-hash the live models-v1 release against the manifest
+        run: python scripts/verify_model_manifest.py
 
   # Tag-only: attach the prebuilt wheels (+ sdist) to the GitHub release so
   # consumers can install without Rust/MSVC, e.g.
