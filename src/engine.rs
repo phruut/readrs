@@ -13,8 +13,7 @@ use crate::ov_backend;
 use crate::preprocess;
 #[cfg(feature = "openvino-backend")]
 use crate::weights::{
-    cache_dir_for, fetch_cached_with_hint, local_dict, parse_dict, parse_dict_owned, BIG_DICT,
-    TINY_DICT,
+    cache_dir_for, fetch_cached_with_hint, local_dict, parse_dict, BIG_DICT, TINY_DICT,
 };
 use crate::weights::{cache_root, check_size, resolve_cache_dir, resolve_model_dir};
 #[cfg(feature = "ort-backend")]
@@ -394,11 +393,8 @@ fn new_ov_engine(
     // ONNX. Explicit `model_dir` beats `OV_IR_DIR` (constructor beats env),
     // which beats the `READRS_MODEL_DIR` fallback.
     let ir_dir = resolve_ir_dir(explicit_dir, model_dir);
-    let dict = match ir_dir
-        .as_deref()
-        .and_then(|d| local_dict(Some(d), rec_size))
-    {
-        Some(json) => parse_dict_owned(&json, rec_size)?,
+    let dict = match local_dict(ir_dir.as_deref(), rec_size)? {
+        Some(dict) => dict,
         None => parse_dict(if rec_size == "tiny" {
             TINY_DICT
         } else {
@@ -407,28 +403,28 @@ fn new_ov_engine(
     };
     let (det_xml_asset, det_bin_asset) = ir_det_assets(det_size);
     let (rec_xml_asset, rec_bin_asset) = ir_rec_assets(rec_size);
-    let (det_xml, det_xml_src) = ir_file_resolved(
+    let (det_xml, det_xml_bytes, det_xml_src) = ir_file_resolved(
         ir_dir.as_deref(),
         det_size,
         "det.xml",
         det_xml_asset,
         cache_root,
     )?;
-    let (det_bin, det_bin_src) = ir_file_resolved(
+    let (det_bin, det_bin_bytes, det_bin_src) = ir_file_resolved(
         ir_dir.as_deref(),
         det_size,
         "det.bin",
         det_bin_asset,
         cache_root,
     )?;
-    let (rec_xml, rec_xml_src) = ir_file_resolved(
+    let (rec_xml, rec_xml_bytes, rec_xml_src) = ir_file_resolved(
         ir_dir.as_deref(),
         rec_size,
         "rec.xml",
         rec_xml_asset,
         cache_root,
     )?;
-    let (rec_bin, rec_bin_src) = ir_file_resolved(
+    let (rec_bin, rec_bin_bytes, rec_bin_src) = ir_file_resolved(
         ir_dir.as_deref(),
         rec_size,
         "rec.bin",
@@ -437,14 +433,18 @@ fn new_ov_engine(
     )?;
     let det_src = combine_sources(det_xml_src, det_bin_src);
     let rec_src = combine_sources(rec_xml_src, rec_bin_src);
+    let det_xml_path = det_xml.to_string_lossy();
+    let det_bin_path = det_bin.to_string_lossy();
+    let rec_xml_path = rec_xml.to_string_lossy();
+    let rec_bin_path = rec_bin.to_string_lossy();
     let mut engine = BackendEngine::Ov(
         ov_backend::OvEngine::from_files(
             det_size,
             rec_size,
-            &det_xml.to_string_lossy(),
-            &det_bin.to_string_lossy(),
-            &rec_xml.to_string_lossy(),
-            &rec_bin.to_string_lossy(),
+            (det_xml_path.as_ref(), det_xml_bytes.as_slice()),
+            (det_bin_path.as_ref(), det_bin_bytes.as_slice()),
+            (rec_xml_path.as_ref(), rec_xml_bytes.as_slice()),
+            (rec_bin_path.as_ref(), rec_bin_bytes.as_slice()),
             dict,
             threads,
             det_threads,
@@ -507,8 +507,11 @@ fn resolve_ir_dir(
 }
 
 /// One IR file: local layout first, else the shared cache or a one-time
-/// release download. Returns the path and `local`/`cached`/`downloaded` with a
-/// single cache probe deciding the label.
+/// release download. Returns its path, the verified bytes, and
+/// `local`/`cached`/`downloaded` with a single cache probe deciding the label.
+/// The bytes are what gets loaded, so a writable cache cannot be swapped
+/// between verification and model load. Local `model_dir` files are trusted by
+/// design and are read once here, with I/O errors naming the path.
 #[cfg(feature = "openvino-backend")]
 fn ir_file_resolved(
     dir: Option<&std::path::Path>,
@@ -516,21 +519,24 @@ fn ir_file_resolved(
     filename: &str,
     asset: &str,
     cache_root: &std::path::Path,
-) -> PyResult<(std::path::PathBuf, &'static str)> {
+) -> PyResult<(std::path::PathBuf, Vec<u8>, &'static str)> {
     if let Some(path) = dir.map(|d| d.join(size).join(filename)) {
         if path.is_file() {
-            return Ok((path, "local"));
+            let bytes = std::fs::read(&path).map_err(|e| {
+                PyRuntimeError::new_err(format!("failed to read local IR {}: {e}", path.display()))
+            })?;
+            return Ok((path, bytes, "local"));
         }
     }
     let cache = cache_dir_for(size, cache_root);
-    let (_, source) = fetch_cached_with_hint(
+    let (bytes, source) = fetch_cached_with_hint(
         &cache,
         filename,
         asset,
         size,
         "pass OV_IR_DIR or model_dir with local IR weights for offline use",
     )?;
-    Ok((cache.join(filename), source))
+    Ok((cache.join(filename), bytes, source))
 }
 
 /// One provenance value for a model whose XML and BIN files resolve

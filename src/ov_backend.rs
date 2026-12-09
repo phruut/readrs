@@ -224,10 +224,10 @@ impl OvEngine {
     pub fn from_files(
         det_model: &str,
         rec_model: &str,
-        det_xml: &str,
-        det_bin: &str,
-        rec_xml: &str,
-        rec_bin: &str,
+        det_xml: (&str, &[u8]),
+        det_bin: (&str, &[u8]),
+        rec_xml: (&str, &[u8]),
+        rec_bin: (&str, &[u8]),
         char_dict: Vec<String>,
         threads: usize,
         det_threads: usize,
@@ -253,12 +253,28 @@ impl OvEngine {
                 .build()
                 .map_err(|e| format!("rayon pool: {e}"))?,
         );
+        // Load IR from the bytes that were already verified by the caller.
+        // Re-reading a path here would leave a window in which a writable
+        // cache could be swapped for different content after verification.
+        let read_ir = |core: &mut Core, ctx: String, xml: (&str, &[u8]), bin: (&str, &[u8])| {
+            let shape = Shape::new(&[bin.1.len() as i64]).map_err(|e| ov_err(&ctx, e))?;
+            let mut weights = Tensor::new(ElementType::U8, &shape).map_err(|e| ov_err(&ctx, e))?;
+            weights
+                .get_raw_data_mut()
+                .map_err(|e| ov_err(&ctx, e))?
+                .copy_from_slice(bin.1);
+            core.read_model_from_buffer(xml.1, Some(&weights))
+                .map_err(|e| ov_err(&ctx, e))
+        };
         // Detector: one dynamic compile (per-image shapes vary; benchmarked
         // still far below ORT). Single request, so a single stream.
         let mut core_det = new_core(det_threads.max(1), Some(1))?;
-        let det_ir = core_det
-            .read_model_from_file(det_xml, det_bin)
-            .map_err(|e| ov_err("read det IR", e))?;
+        let det_ir = read_ir(
+            &mut core_det,
+            format!("read det IR {}", det_xml.0),
+            det_xml,
+            det_bin,
+        )?;
         let mut det_compiled = core_det
             .compile_model(&det_ir, DeviceType::CPU)
             .map_err(|e| ov_err("compile det", e))?;
@@ -272,9 +288,12 @@ impl OvEngine {
         let mut core_rec = new_core(per, Some(pool.min(4)))?;
         let mut rec_compiled = Vec::with_capacity(REC_BUCKETS.len());
         for &b in &REC_BUCKETS {
-            let mut ir = core_rec
-                .read_model_from_file(rec_xml, rec_bin)
-                .map_err(|e| ov_err("read rec IR", e))?;
+            let mut ir = read_ir(
+                &mut core_rec,
+                format!("read rec IR {}", rec_xml.0),
+                rec_xml,
+                rec_bin,
+            )?;
             ir.reshape_single_input(
                 &PartialShape::new_static(4, &[1, 3, REC_H as i64, b as i64])
                     .map_err(|e| ov_err("bucket shape", e))?,
