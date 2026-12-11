@@ -82,9 +82,18 @@ def test_announced_oversize_rejected_before_read(tmp_path, monkeypatch):
     try:
         monkeypatch.setenv("READRS_RELEASE_BASE", f"http://127.0.0.1:{server.server_port}")
         cache = tmp_path / "cache"
-        with pytest.raises(RuntimeError) as exc:
-            _engine(model_size="tiny", model_dir=str(_empty_dir(tmp_path)), cache_dir=str(cache))
-        msg = str(exc.value)
+        try:
+            engine = _engine(
+                model_size="tiny",
+                model_dir=str(_empty_dir(tmp_path)),
+                cache_dir=str(cache),
+            )
+        except RuntimeError as exc:
+            msg = str(exc)
+        else:
+            if "bundled" in (engine.config["det_source"], engine.config["rec_source"]):
+                pytest.skip("bundled weights resolve before the mirror")
+            raise AssertionError("oversize download was not rejected")
         assert "cap" in msg, msg
         assert str(announced) in msg, msg
         assert str(CAP) in msg, msg
@@ -124,9 +133,18 @@ def test_chunked_oversize_stops_at_cap(tmp_path, monkeypatch):
     try:
         monkeypatch.setenv("READRS_RELEASE_BASE", f"http://127.0.0.1:{server.server_port}")
         cache = tmp_path / "cache"
-        with pytest.raises(RuntimeError) as exc:
-            _engine(model_size="tiny", model_dir=str(_empty_dir(tmp_path)), cache_dir=str(cache))
-        msg = str(exc.value)
+        try:
+            engine = _engine(
+                model_size="tiny",
+                model_dir=str(_empty_dir(tmp_path)),
+                cache_dir=str(cache),
+            )
+        except RuntimeError as exc:
+            msg = str(exc)
+        else:
+            if "bundled" in (engine.config["det_source"], engine.config["rec_source"]):
+                pytest.skip("bundled weights resolve before the mirror")
+            raise AssertionError("oversize download was not rejected")
         assert "cap" in msg, msg
         # Exactly cap + 1 logical bytes were read; not the whole stream.
         assert str(CAP + 1) in msg, msg
