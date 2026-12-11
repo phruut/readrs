@@ -58,9 +58,9 @@ jobs:
       # Self-contained test wheel: bundles every size so the suite stays
       # offline and never depends on release assets. The platform jobs below
       # cover the code-only + model_dir path; `download-check` covers downloads.
-      # pyo3/extension-module: passed explicitly because maturin ignores
-      # pyproject's feature list whenever the CLI passes --features.
-      - run: maturin build --release --locked --features bundled-all,pyo3/extension-module --out dist-test
+      # pyo3/extension-module and python: passed explicitly because maturin
+      # ignores pyproject's feature list whenever the CLI passes --features.
+      - run: maturin build --release --locked --features bundled-all,python,pyo3/extension-module --out dist-test
       - run: python -m pip install dist-test/*.whl
       - run: python -m pytest tests -q
 
@@ -108,8 +108,55 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --check
       - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo clippy --release --locked --features python,pyo3/extension-module --all-targets -- -D warnings
       - run: python -m pip install "ruff==0.16.3"
       - run: ruff check tests benchmarks python scripts
+
+  # Proves the crate is a real Rust library with no Python requirement:
+  # build, test, clippy, docs, package contents, publish dry-run, dependency
+  # tree, and an example binary with no libpython. The Python wheel jobs below
+  # cover the bindings.
+  rust-only:
+    name: Rust library
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+      - name: Check crate contents and publish dry-run
+        run: |
+          cargo package --list --locked > "$RUNNER_TEMP/package-list.txt"
+          if grep -q '\.onnx$' "$RUNNER_TEMP/package-list.txt"; then
+            echo "::error::crate package contains .onnx weights"
+            grep '\.onnx$' "$RUNNER_TEMP/package-list.txt"
+            exit 1
+          fi
+          grep -qx 'README.md' "$RUNNER_TEMP/package-list.txt"
+          grep -q 'THIRD_PARTY_LICENSES.md' "$RUNNER_TEMP/package-list.txt"
+          grep -q 'examples/ocr.rs' "$RUNNER_TEMP/package-list.txt"
+          cargo publish --dry-run --locked
+      - name: Check the default dependency tree has no PyO3 or numpy
+        run: |
+          cargo tree -e normal --no-default-features --features ort-backend > "$RUNNER_TEMP/tree.txt"
+          if grep -Eq '(^|[^a-zA-Z])(pyo3|numpy) v' "$RUNNER_TEMP/tree.txt"; then
+            echo "::error::default dependency tree contains PyO3 or numpy"
+            grep -E '(pyo3|numpy)' "$RUNNER_TEMP/tree.txt"
+            exit 1
+          fi
+      - name: Check the example binary has no Python DLL dependency
+        run: |
+          cargo build --release --locked --example ocr
+          ldd target/release/examples/ocr > ldd.txt
+          cat ldd.txt
+          if grep -qi python ldd.txt; then
+            echo "::error::example binary links a Python runtime"
+            exit 1
+          fi
 
   linux:
     if: github.event_name != 'push' || github.ref_type == 'tag'
@@ -208,9 +255,9 @@ jobs:
           # plugins.xml + plugin adjacent. Repair would relocate the linked
           # libs into .libs/ (hashed names), stranding plugins.xml/the dlopen'd
           # CPU plugin, which it can't see).
-          # pyo3/extension-module must be repeated: maturin ignores pyproject's
-          # feature list when the CLI passes --features.
-          args: --release --locked --no-default-features --features openvino-backend,pyo3/extension-module --auditwheel skip --out dist
+          # pyo3/extension-module and python must be repeated: maturin ignores
+          # pyproject's feature list when the CLI passes --features.
+          args: --release --locked --no-default-features --features openvino-backend,python,pyo3/extension-module --auditwheel skip --out dist
           sccache: "true"
           manylinux: "2_34"
           # TAG-TIME GATE (C31): `--auditwheel skip` leaves the manylinux_2_34
@@ -385,7 +432,7 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --locked --no-default-features --features openvino-backend,pyo3/extension-module --out dist
+          args: --release --locked --no-default-features --features openvino-backend,python,pyo3/extension-module --out dist
           sccache: "true"
       - name: Test installed OV wheel (OpenVINO only)
         shell: bash
@@ -507,7 +554,7 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --locked --no-default-features --features openvino-backend,pyo3/extension-module --out dist
+          args: --release --locked --no-default-features --features openvino-backend,python,pyo3/extension-module --out dist
           sccache: "true"
       - name: Test installed OV wheel (OpenVINO only)
         shell: bash
@@ -741,7 +788,7 @@ jobs:
     name: Attach wheels to release
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [version-check, lint, lint-ov, tests, linux, windows, macos, sdist, download-check, linux-ov, windows-ov, macos-ov, ov-download-check]
+    needs: [version-check, lint, rust-only, lint-ov, tests, linux, windows, macos, sdist, download-check, linux-ov, windows-ov, macos-ov, ov-download-check]
     permissions:
       contents: write
     steps:

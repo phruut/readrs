@@ -1,8 +1,7 @@
 //! Model weights: embedded assets, pinned SHA-256 verification, resolution
 //! from `model_dir`/bundles/cache, and the download cache.
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
-use pyo3::prelude::*;
+use crate::error::OcrError;
 #[cfg(feature = "ort-backend")]
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -118,10 +117,10 @@ pub(crate) fn parse_dict(json: &str) -> Vec<String> {
     serde_json::from_str(json).expect("embedded char_dict.json is valid")
 }
 
-pub(crate) fn check_size(size: &str) -> PyResult<()> {
+pub(crate) fn check_size(size: &str) -> Result<(), OcrError> {
     match size {
         "tiny" | "small" | "medium" => Ok(()),
-        other => Err(PyValueError::new_err(format!(
+        other => Err(OcrError::invalid_argument(format!(
             "unknown model_size {other:?}; expected 'tiny', 'small', or 'medium'"
         ))),
     }
@@ -156,13 +155,16 @@ fn bundled_rec(size: &str) -> Option<&'static [u8]> {
 }
 
 /// Explicit model directory: constructor arg wins, else READRS_MODEL_DIR.
-pub(crate) fn resolve_model_dir(explicit: Option<&str>) -> Option<std::path::PathBuf> {
-    let raw = explicit
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| std::env::var("READRS_MODEL_DIR").ok())
-        .filter(|s| !s.is_empty())?;
-    Some(std::path::PathBuf::from(raw))
+pub(crate) fn resolve_model_dir(explicit: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    explicit
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| {
+            std::env::var("READRS_MODEL_DIR")
+                .ok()
+                .filter(|raw| !raw.is_empty())
+                .map(std::path::PathBuf::from)
+        })
 }
 
 /// Local `{model_dir}/{size}/{filename}` override, when present and plausible.
@@ -175,7 +177,7 @@ fn local_model_bytes(
     dir: Option<&std::path::Path>,
     size: &str,
     filename: &str,
-) -> PyResult<Option<Vec<u8>>> {
+) -> Result<Option<Vec<u8>>, OcrError> {
     let Some(dir) = dir else {
         return Ok(None);
     };
@@ -184,7 +186,7 @@ fn local_model_bytes(
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(PyRuntimeError::new_err(format!(
+            return Err(OcrError::io(format!(
                 "failed to read local weights {}: {e}",
                 path.display()
             )))
@@ -199,7 +201,7 @@ fn local_model_bytes(
         return Ok(None);
     }
     if !local_plausible_weights(filename, &bytes) {
-        return Err(PyRuntimeError::new_err(format!(
+        return Err(OcrError::engine(format!(
             "local weights {} ({} bytes) have the wrong magic or are truncated; \
              replace the file or remove it to use bundled/cached weights",
             path.display(),
@@ -216,7 +218,7 @@ fn local_model_bytes(
 pub(crate) fn local_dict(
     dir: Option<&std::path::Path>,
     size: &str,
-) -> PyResult<Option<Vec<String>>> {
+) -> Result<Option<Vec<String>>, OcrError> {
     let Some(dir) = dir else {
         return Ok(None);
     };
@@ -227,20 +229,20 @@ pub(crate) fn local_dict(
         // `read_to_string` reports invalid UTF-8 as InvalidData; that is a
         // decode error, not a missing file, and must name the path.
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            return Err(PyValueError::new_err(format!(
+            return Err(OcrError::invalid_argument(format!(
                 "invalid UTF-8 in {}: {e}",
                 path.display()
             )))
         }
         Err(e) => {
-            return Err(PyRuntimeError::new_err(format!(
+            return Err(OcrError::io(format!(
                 "failed to read local dictionary {}: {e}",
                 path.display()
             )))
         }
     };
     serde_json::from_str(&json).map(Some).map_err(|e| {
-        PyValueError::new_err(format!(
+        OcrError::invalid_argument(format!(
             "invalid char_dict.json for {size:?} at {}: {e}",
             path.display()
         ))
@@ -276,7 +278,7 @@ pub(crate) fn resolve_det(
     size: &str,
     model_dir: Option<&std::path::Path>,
     cache_root: &std::path::Path,
-) -> PyResult<(Cow<'static, [u8]>, &'static str)> {
+) -> Result<(Cow<'static, [u8]>, &'static str), OcrError> {
     if let Some(bytes) = local_model_bytes(model_dir, size, "det.onnx")? {
         return Ok((Cow::Owned(bytes), "local"));
     }
@@ -295,7 +297,7 @@ pub(crate) fn resolve_rec(
     size: &str,
     model_dir: Option<&std::path::Path>,
     cache_root: &std::path::Path,
-) -> PyResult<ResolvedRec> {
+) -> Result<ResolvedRec, OcrError> {
     let dict = match local_dict(model_dir, size)? {
         Some(dict) => dict,
         None => parse_dict(if size == "tiny" { TINY_DICT } else { BIG_DICT }),
@@ -324,24 +326,27 @@ fn release_base() -> String {
 
 /// Cache root override: constructor arg wins, else READRS_CACHE_DIR.
 /// `None` means the default OS cache root.
-pub(crate) fn resolve_cache_dir(explicit: Option<&str>) -> Option<std::path::PathBuf> {
-    let raw = explicit
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| std::env::var("READRS_CACHE_DIR").ok())
-        .filter(|s| !s.is_empty())?;
-    Some(std::path::PathBuf::from(raw))
+pub(crate) fn resolve_cache_dir(explicit: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    explicit
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| {
+            std::env::var("READRS_CACHE_DIR")
+                .ok()
+                .filter(|raw| !raw.is_empty())
+                .map(std::path::PathBuf::from)
+        })
 }
 
 /// Cache root shared by ONNX and IR weights. An override is used as-is
 /// (unversioned: `{root}/{size}/`); otherwise the default versioned OS
 /// cache root (`.../readrs/v<VERSION>`) applies.
-pub(crate) fn cache_root(custom: Option<&std::path::Path>) -> PyResult<std::path::PathBuf> {
+pub(crate) fn cache_root(custom: Option<&std::path::Path>) -> Result<std::path::PathBuf, OcrError> {
     if let Some(p) = custom {
         return Ok(p.to_path_buf());
     }
     dirs::cache_dir()
-        .ok_or_else(|| PyRuntimeError::new_err("cannot determine a cache directory for models"))
+        .ok_or_else(|| OcrError::io("cannot determine a cache directory for models"))
         .map(|d| d.join("readrs").join(format!("v{VERSION}")))
 }
 
@@ -358,7 +363,7 @@ fn model_bytes(
     filename: &str,
     asset: &str,
     cache_root: &std::path::Path,
-) -> PyResult<(Vec<u8>, &'static str)> {
+) -> Result<(Vec<u8>, &'static str), OcrError> {
     fetch_cached_with_hint(
         &cache_dir_for(size, cache_root),
         filename,
@@ -437,7 +442,11 @@ fn download_agent() -> &'static ureq::Agent {
 /// `create_new` keeps concurrent writers off each other's temp path; a failed
 /// rename removes the temp file and surfaces as an error instead of a
 /// "downloaded" file that never landed.
-fn write_cache_file(cache_dir: &std::path::Path, filename: &str, bytes: &[u8]) -> PyResult<()> {
+fn write_cache_file(
+    cache_dir: &std::path::Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(), OcrError> {
     static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -459,11 +468,11 @@ fn write_cache_file(cache_dir: &std::path::Path, filename: &str, bytes: &[u8]) -
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-        return Err(PyRuntimeError::new_err(format!("cannot write cache: {e}")));
+        return Err(OcrError::io(format!("cannot write cache: {e}")));
     }
     if let Err(e) = std::fs::rename(&tmp, cache_dir.join(filename)) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(PyRuntimeError::new_err(format!(
+        return Err(OcrError::io(format!(
             "cannot move cached weights into place: {e}"
         )));
     }
@@ -480,7 +489,7 @@ pub(crate) fn fetch_cached_with_hint(
     asset: &str,
     size: &str,
     offline_hint: &str,
-) -> PyResult<(Vec<u8>, &'static str)> {
+) -> Result<(Vec<u8>, &'static str), OcrError> {
     let path = cache_dir.join(filename);
     if let Ok(bytes) = std::fs::read(&path) {
         if plausible_weights(filename, &bytes) {
@@ -501,10 +510,10 @@ pub(crate) fn fetch_cached_with_hint(
         }
     }
     std::fs::create_dir_all(cache_dir)
-        .map_err(|e| PyRuntimeError::new_err(format!("cannot create cache dir: {e}")))?;
+        .map_err(|e| OcrError::io(format!("cannot create cache dir: {e}")))?;
     let url = format!("{}/{}/{}", release_base(), models_tag(), asset);
     let resp = download_agent().get(&url).call().map_err(|e| {
-        PyRuntimeError::new_err(format!(
+        OcrError::io(format!(
             "failed to download {size} model from {url}: {e}; {offline_hint}"
         ))
     })?;
@@ -513,7 +522,7 @@ pub(crate) fn fetch_cached_with_hint(
         .and_then(|v| v.trim().parse().ok());
     if let Some(announced) = expected_len {
         if announced > MAX_ASSET_BYTES {
-            return Err(PyRuntimeError::new_err(format!(
+            return Err(OcrError::engine(format!(
                 "asset {asset} from {url} announces {announced} bytes, \
                  exceeding the {MAX_ASSET_BYTES}-byte per-asset cap"
             )));
@@ -522,9 +531,9 @@ pub(crate) fn fetch_cached_with_hint(
     let mut bytes = Vec::new();
     let mut bounded = std::io::Read::take(resp.into_reader(), (MAX_ASSET_BYTES + 1) as u64);
     std::io::Read::read_to_end(&mut bounded, &mut bytes)
-        .map_err(|e| PyRuntimeError::new_err(format!("failed reading {size} model: {e}")))?;
+        .map_err(|e| OcrError::io(format!("failed reading {size} model: {e}")))?;
     if bytes.len() > MAX_ASSET_BYTES {
-        return Err(PyRuntimeError::new_err(format!(
+        return Err(OcrError::engine(format!(
             "asset {asset} from {url} exceeds the {MAX_ASSET_BYTES}-byte per-asset cap \
              ({} bytes read); no cache entry was written",
             bytes.len()
@@ -532,20 +541,20 @@ pub(crate) fn fetch_cached_with_hint(
     }
     if let Some(expected) = expected_len {
         if bytes.len() != expected {
-            return Err(PyRuntimeError::new_err(format!(
+            return Err(OcrError::engine(format!(
                 "downloaded {size} model from {url} is truncated: {} of {expected} bytes",
                 bytes.len()
             )));
         }
     }
     if !plausible_weights(filename, &bytes) {
-        return Err(PyRuntimeError::new_err(format!(
+        return Err(OcrError::engine(format!(
             "downloaded {size} model from {url} looks invalid ({} bytes)",
             bytes.len()
         )));
     }
     if let Err(e) = verify_weights(asset, &bytes) {
-        return Err(PyRuntimeError::new_err(format!(
+        return Err(OcrError::engine(format!(
             "downloaded {size} model from {url} failed SHA-256 verification: {e}"
         )));
     }

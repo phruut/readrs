@@ -1,15 +1,21 @@
-//! Input decoding and conversion between Python objects, encoded bytes and
+//! Input decoding and conversion between encoded bytes, borrowed views and
 //! the internal RGB buffer.
 
 use crate::ocr::ImageRgb;
+#[cfg(feature = "python")]
 use crate::preprocess;
+#[cfg(feature = "python")]
 use numpy::{
     PyArray, PyArrayDescrMethods as _, PyArrayDyn, PyArrayMethods as _, PyUntypedArray,
     PyUntypedArrayMethods as _,
 };
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyRuntimeError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::pybacked::PyBackedBytes;
+#[cfg(feature = "python")]
 use std::sync::OnceLock;
 
 /// Encoded-image decode caps. A crafted header cannot make the decoder
@@ -56,7 +62,7 @@ fn checked_rgb_len(w: u32, h: u32) -> Result<usize, String> {
 ///
 /// With `auto_orient`, apply the container's orientation tag (EXIF, WebP, TIFF)
 /// so phone photos are read upright. Bounds then refer to the oriented image.
-fn decode_rgb(bytes: &[u8], auto_orient: bool) -> Result<ImageRgb, String> {
+pub(crate) fn decode_rgb(bytes: &[u8], auto_orient: bool) -> Result<ImageRgb, String> {
     use image::ImageDecoder as _;
     let limits = decode_limits();
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -92,6 +98,7 @@ fn decode_rgb(bytes: &[u8], auto_orient: bool) -> Result<ImageRgb, String> {
 /// True when encoded bytes carry no orientation transform. Reads container
 /// metadata only, so `prepare` can keep its byte pass-through for ordinary
 /// images.
+#[cfg(feature = "python")]
 fn encoded_orientation_is_identity(bytes: &[u8]) -> Result<bool, String> {
     use image::ImageDecoder as _;
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -107,12 +114,14 @@ fn encoded_orientation_is_identity(bytes: &[u8]) -> Result<bool, String> {
 }
 
 /// Channel order of a 3-channel array input.
+#[cfg(feature = "python")]
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum ColorSpace {
     Rgb,
     Bgr,
 }
 
+#[cfg(feature = "python")]
 pub(crate) fn parse_colorspace(s: &str) -> Result<ColorSpace, String> {
     match s {
         "rgb" => Ok(ColorSpace::Rgb),
@@ -123,11 +132,16 @@ pub(crate) fn parse_colorspace(s: &str) -> Result<ColorSpace, String> {
     }
 }
 
+/// Borrowed Python `bytes` payload used by the binding input path.
+#[cfg(feature = "python")]
+pub(crate) type EncodedBytes = PyBackedBytes;
+
 /// One OCR input, already separated (under the GIL) into encoded bytes or raw
 /// pixels. Bytes still decode in parallel without the GIL; pixels skip decode.
 /// The bool is `auto_orient` and only affects encoded bytes.
+#[cfg(feature = "python")]
 pub(crate) enum RawInput {
-    Encoded(PyBackedBytes, bool),
+    Encoded(EncodedBytes, bool),
     Pixels(ImageRgb),
 }
 
@@ -135,6 +149,7 @@ pub(crate) enum RawInput {
 /// panic (not error) when the capsule is unavailable, so the array paths must
 /// check first; bytes-only use works on a bare install with no numpy at all.
 /// Only success is cached: a transient import failure stays retryable.
+#[cfg(feature = "python")]
 fn numpy_available(py: Python<'_>) -> bool {
     static AVAILABLE: OnceLock<()> = OnceLock::new();
     if AVAILABLE.get().is_some() {
@@ -149,6 +164,7 @@ fn numpy_available(py: Python<'_>) -> bool {
 
 /// Split a `bytes | numpy.ndarray` argument. The ndarray branch is checked
 /// first so buffer-like arrays never fall through to the bytes path.
+#[cfg(feature = "python")]
 pub(crate) fn extract_input(
     obj: &Bound<'_, PyAny>,
     colorspace: ColorSpace,
@@ -169,6 +185,7 @@ pub(crate) fn extract_input(
 
 /// Copy a uint8 array into an RGB buffer: `(H, W, 3)` is moved (or BGR-swapped),
 /// `(H, W)` gray is expanded, `(H, W, 4)` drops alpha (BGRA when bgr).
+#[cfg(feature = "python")]
 fn image_from_numpy(obj: &Bound<'_, PyAny>, colorspace: ColorSpace) -> Result<ImageRgb, String> {
     let untyped = obj
         .downcast::<PyUntypedArray>()
@@ -247,6 +264,7 @@ fn image_from_numpy(obj: &Bound<'_, PyAny>, colorspace: ColorSpace) -> Result<Im
 }
 
 /// Own the pixels behind a RawInput (decoding bytes when needed).
+#[cfg(feature = "python")]
 pub(crate) fn raw_to_image(raw: &RawInput) -> Result<ImageRgb, String> {
     match raw {
         RawInput::Encoded(bytes, auto_orient) => decode_rgb(bytes, *auto_orient),
@@ -259,6 +277,7 @@ pub(crate) fn raw_to_image(raw: &RawInput) -> Result<ImageRgb, String> {
 }
 
 /// Export an RGB image as a C-contiguous `(H, W, 3)` uint8 array.
+#[cfg(feature = "python")]
 pub(crate) fn image_to_pyarray<'py>(
     py: Python<'py>,
     img: &ImageRgb,
@@ -279,7 +298,7 @@ pub(crate) fn image_to_pyarray<'py>(
 /// Encode an RGB image to PNG bytes. If the image is grayscale (all channels
 /// equal, e.g. after denoise/deskew/binarize) it is written as a smaller 8-bit
 /// grayscale PNG; otherwise as RGB.
-fn encode_png(img: ImageRgb) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_png(img: ImageRgb) -> Result<Vec<u8>, String> {
     let n = img.w * img.h;
     let is_gray = (0..n).all(|i| {
         img.data[i * 3] == img.data[i * 3 + 1] && img.data[i * 3 + 1] == img.data[i * 3 + 2]
@@ -305,6 +324,7 @@ fn encode_png(img: ImageRgb) -> Result<Vec<u8>, String> {
 
 /// Prepared image, either as PNG bytes (default) or raw pixels when the
 /// caller asked for an array (avoids a PNG round-trip before `ocr`).
+#[cfg(feature = "python")]
 pub(crate) enum Prepared {
     Bytes(Vec<u8>),
     Pixels(ImageRgb),
@@ -313,6 +333,7 @@ pub(crate) enum Prepared {
 /// Run the (enabled) preprocessing steps. With no option enabled, bytes without
 /// an orientation tag pass through unchanged and arrays only convert layouts
 /// (no resampling).
+#[cfg(feature = "python")]
 pub(crate) fn prepare_raw(
     raw: &RawInput,
     opts: preprocess::PreOpts,

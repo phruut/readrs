@@ -7,6 +7,7 @@ use crate::engine::{
 use crate::input::{
     extract_input, image_to_pyarray, parse_colorspace, prepare_raw, Prepared, RawInput,
 };
+use crate::output::OcrOutput;
 #[cfg(feature = "openvino-backend")]
 use crate::ov_backend;
 use crate::preprocess;
@@ -16,13 +17,6 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyTuple};
 use std::sync::Mutex;
-
-/// Plain-Rust OCR output (GIL-free), assembled into a Python dict afterwards.
-pub(crate) type RawResult = (
-    String,
-    String,
-    Vec<(usize, [i32; 2], [i32; 2], String, f32)>,
-);
 
 /// Accept a signed integer at the pyo3 boundary for an unsigned option and
 /// reject negatives as `ValueError` (pyo3 would otherwise raise `OverflowError`
@@ -37,19 +31,29 @@ fn opt_usize(name: &str, value: Option<i64>) -> PyResult<Option<usize>> {
     }
 }
 
-fn build_dict<'py>(py: Python<'py>, raw: RawResult) -> PyResult<Bound<'py, PyDict>> {
-    let (text, structured, items) = raw;
+fn build_dict<'py>(py: Python<'py>, raw: OcrOutput) -> PyResult<Bound<'py, PyDict>> {
+    let OcrOutput {
+        text,
+        structured_text,
+        lines,
+    } = raw;
     let out = PyDict::new(py);
     out.set_item("text", text)?;
-    out.set_item("structured_text", structured)?;
+    out.set_item("structured_text", structured_text)?;
     let bounds = PyDict::new(py);
-    for (i, tl, br, t, conf) in items {
+    for line in lines {
         let entry = PyDict::new(py);
-        entry.set_item("topLeftCoord", PyTuple::new(py, [tl[0], tl[1]])?)?;
-        entry.set_item("bottomRightCoord", PyTuple::new(py, [br[0], br[1]])?)?;
-        entry.set_item("text", t)?;
-        entry.set_item("confidence", conf)?;
-        bounds.set_item(i, entry)?;
+        entry.set_item(
+            "topLeftCoord",
+            PyTuple::new(py, [line.bounds[0], line.bounds[1]])?,
+        )?;
+        entry.set_item(
+            "bottomRightCoord",
+            PyTuple::new(py, [line.bounds[2], line.bounds[3]])?,
+        )?;
+        entry.set_item("text", line.text)?;
+        entry.set_item("confidence", line.confidence)?;
+        bounds.set_item(line.index, entry)?;
     }
     out.set_item("bounds", bounds)?;
     Ok(out)
@@ -145,8 +149,8 @@ impl OcrEngine {
         let size = model_size.to_string();
         let det_size = det_model_size.map(str::to_string);
         let rec_size = rec_model_size.map(str::to_string);
-        let dir = model_dir.map(str::to_string);
-        let cache = cache_dir.map(str::to_string);
+        let dir = model_dir.map(std::path::PathBuf::from);
+        let cache = cache_dir.map(std::path::PathBuf::from);
         let (engine, backend, det_source, rec_source, resolved_dir, resolved_cache) = py
             .allow_threads(|| {
                 new_engine(
@@ -245,10 +249,10 @@ impl OcrEngine {
             .allow_threads(|| run_rec(&self.inner, &raws))
             .map_err(PyRuntimeError::new_err)?;
         out.into_iter()
-            .map(|(t, conf)| {
+            .map(|read| {
                 let d = PyDict::new(py);
-                d.set_item("text", t)?;
-                d.set_item("confidence", conf)?;
+                d.set_item("text", read.text)?;
+                d.set_item("confidence", read.confidence)?;
                 Ok(d)
             })
             .collect()

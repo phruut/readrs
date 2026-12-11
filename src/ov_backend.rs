@@ -66,6 +66,7 @@ pub fn rec_bucket(w: usize) -> usize {
 }
 
 /// Loaded backend probe: OpenVINO runtime version string.
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 pub fn runtime_version() -> String {
     let v = openvino::version();
     format!("{} ({})", v.description, v.build_number)
@@ -187,6 +188,7 @@ struct OvRecWorker {
 /// OpenVINO twin of `ocr::Engine`: same pipeline stages, thresholds, and
 /// output contract; only the inference calls differ. See module docs for the
 /// bucketing and singleton-batch constraints.
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 pub struct OvEngine {
     det_model: String,
     rec_model: String,
@@ -368,6 +370,7 @@ impl OvEngine {
         }
     }
 
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub fn settings(&self) -> Vec<(&'static str, usize)> {
         vec![
             ("threads", self.threads),
@@ -386,6 +389,7 @@ impl OvEngine {
         ]
     }
 
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub fn model_names(&self) -> Vec<(&'static str, String)> {
         vec![
             ("det_model_size", self.det_model.clone()),
@@ -393,6 +397,7 @@ impl OvEngine {
         ]
     }
 
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub fn det_settings(&self) -> Vec<(&'static str, f64)> {
         vec![
             ("det_thresh", self.det_thresh as f64),

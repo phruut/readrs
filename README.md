@@ -1,16 +1,20 @@
 # readrs
 
-CPU OCR for Python 3.8+. PaddleOCR's PP-OCRv6 detector and recognizer in a Rust
-extension, running on ONNX Runtime or OpenVINO. No OpenCV, PaddlePaddle, or
-Python inference package.
+CPU OCR for Rust and Python 3.8+. PaddleOCR's PP-OCRv6 detector and recognizer
+in a Rust library, with Python bindings as an optional feature, running on ONNX
+Runtime or OpenVINO. No OpenCV, PaddlePaddle, or Python inference package.
 
 ## Features
 
+- **Rust and Python.** The `readrs` crate exposes `Engine` and `EngineOptions`;
+  the wheel keeps the same engine behind `OcrEngine`.
 - **PP-OCRv6 det + rec.** `tiny`, `small`, `medium`, and mixed sizes per engine.
-- **One API.** `ocr`, `ocr_batch`, `det` (boxes), `rec` (pre-cropped lines),
-  `prepare`, `ocr_base64`.
-- **Bytes, base64, or arrays.** C-contiguous `uint8` input; no codec round-trip
-  for arrays. `prepare(..., return_array=True)` returns an array.
+- **One engine, two surfaces.** Rust `Engine` with `ocr`, `ocr_bytes`,
+  `ocr_batch`, `detect`, `recognize` and `prepare`; Python `ocr`, `ocr_batch`,
+  `det`, `rec`, `prepare` and `ocr_base64`.
+- **Rust image views.** Borrowed RGB, RGBA, BGRA, or gray pixels; no copy.
+- **Python inputs.** Bytes, base64, or C-contiguous `uint8` arrays; no codec
+  round-trip for arrays. `prepare(..., return_array=True)` returns an array.
 - **Two text views.** `text` in reading order, `structured_text` preserving
   columns and indentation, plus per-line boxes and confidence.
 - **Rust preprocessing.** `resize`, `denoise`, `deskew`, `binarize`; boxes are
@@ -23,6 +27,18 @@ Python inference package.
   [docs/install.md](docs/install.md).
 
 ## Install
+
+### Rust
+
+```bash
+cargo add readrs
+```
+
+The default feature is ONNX Runtime. The first engine construction downloads the
+tiny model once unless `model_dir` or `READRS_MODEL_DIR` points at local
+weights. The crate is documented in [docs/rust.md](docs/rust.md).
+
+### Python
 
 readrs is not on PyPI. Install a wheel from the
 [releases page](https://github.com/phruut/readrs/releases):
@@ -48,6 +64,28 @@ comparison are in [docs/install.md](docs/install.md).
 installing the other.
 
 ## Quick start
+
+### Rust
+
+```rust
+use readrs::{Engine, EngineOptions};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = Engine::new(EngineOptions::default())?;
+    let output = engine.ocr_bytes(&std::fs::read("page.jpg")?)?;
+
+    println!("{}", output.text);
+    for line in &output.lines {
+        println!("{} {:?}", line.text, line.bounds);
+    }
+    Ok(())
+}
+```
+
+Reuse one engine for repeated calls. See [docs/rust.md](docs/rust.md) for
+`ImageView`, batching, preprocessing, models and errors.
+
+### Python
 
 ```python
 from pathlib import Path
@@ -95,6 +133,10 @@ which resolves columns differently, so it need not follow the key order.
 `text` and `bounds` match the
 `paddle-ocr-api` JSON contract. See [docs/api.md](docs/api.md).
 
+The Rust API returns the same values as `OcrOutput { text, structured_text,
+lines }`, where each `OcrLine` has `index`, `text`, `confidence` and `bounds`.
+See [docs/rust.md](docs/rust.md#results).
+
 ## Models
 
 | size | det + rec | notes |
@@ -107,7 +149,8 @@ Resolution order: `model_dir` (`READRS_MODEL_DIR`) > bundled > cache >
 download. The default cache is `.../readrs/v<version>`; `cache_dir`
 (`READRS_CACHE_DIR`) overrides it. `engine.config` reports the source per
 model. Official downloads are checked against a pinned SHA-256 before they are
-cached. Local layout:
+cached. The Rust crate uses the same layout and resolution order; see
+[docs/rust.md](docs/rust.md#models). Local layout:
 
 ```
 {model_dir}/{size}/det.onnx
@@ -129,8 +172,9 @@ The detector runs the PP-OCRv6 detection model on a resized image, turns the
 detection map into quadrilateral boxes, and crops from the working image (the
 resized image when `resize=True`); bounds are mapped back to the original
 input. The recognizer reads each crop and decodes the character sequence. A
-layout pass rebuilds reading order and `structured_text`. Python only marshals
-input and output; the image pipeline and post-processing are Rust.
+layout pass rebuilds reading order and `structured_text`. The Python layer only
+marshals input and output; the crate runs the image pipeline and
+post-processing.
 
 ## Performance
 
@@ -143,6 +187,7 @@ the repo.
 
 | file | contents |
 |---|---|
+| [docs/rust.md](docs/rust.md) | Rust install, `Engine` API, images, models, threading, errors |
 | [docs/api.md](docs/api.md) | signatures, defaults, environment overrides, result keys |
 | [docs/usage.md](docs/usage.md) | numpy input, batching, preprocessing, `structured_text` |
 | [docs/install.md](docs/install.md) | platform matrix, glibc floors, OpenVINO choice |

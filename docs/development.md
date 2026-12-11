@@ -43,8 +43,11 @@ maturin develop --release      # build + install into the current environment
 maturin build --release        # produce a wheel in target/wheels/
 ```
 
-Add `--features bundled-tiny`, `bundled-small`, `bundled-medium`, or
-`bundled-all` to embed weights. Bundled features require `ort-backend`: the
+Add `--features bundled-tiny,python,pyo3/extension-module` (or
+`bundled-small`, `bundled-medium`, or `bundled-all` in place of `bundled-tiny`)
+to embed weights. A command that passes `--features` replaces the
+`pyproject.toml` list, so repeat `python,pyo3/extension-module` or the wheel has
+no bindings. Bundled features require `ort-backend`: the
 OpenVINO backend uses IR files and cannot embed ONNX weights. The default wheel
 bundles nothing (code-only; sizes download on first use, see the README).
 Bundled builds need a git clone: the release source archive leaves out the
@@ -54,19 +57,28 @@ fails early with a tailored message if a bundled feature is enabled without
 case); the message tells you to use a git clone or disable `bundled-*` and
 download weights at runtime.
 
-Requires a Rust toolchain. ONNX Runtime is fetched automatically by the `ort`
+Requires Rust 1.88 or newer. ONNX Runtime is fetched automatically by the `ort`
 crate at build time and bundled into the wheel (statically linked into the
 extension on Windows).
+
+The default crate is a pure Rust library. `cargo build --release`,
+`cargo test --release`,
+`cargo clippy --release --locked --all-targets -- -D warnings`,
+`cargo doc --no-deps` and
+`cargo run --example ocr -- tests/fixtures/document.png` run without Python. The
+Python extension is opt-in with the `python` feature; `pyproject.toml` enables
+it for `maturin`.
 
 ### Building the OpenVINO wheel
 
 The OpenVINO wheel ships under a separate distribution name
 (`readrs-openvino`) with `backend="ov"`, so both wheels can coexist as
 release assets. It is built with `--no-default-features` (which drops the
-`ort-backend` default) and `--features openvino-backend,pyo3/extension-module`,
-with the OpenVINO native libs available at build time. The
-`pyo3/extension-module` feature must be repeated on the command line: maturin
-ignores `pyproject.toml`'s feature list when `--features` is passed.
+`ort-backend` default) and
+`--features openvino-backend,python,pyo3/extension-module`, with the OpenVINO
+native libs available at build time. The `python` and `pyo3/extension-module`
+features must be repeated on the command line: maturin ignores
+`pyproject.toml`'s feature list when `--features` is passed.
 
 ```bash
 # one-time: pip install "openvino==2026.4.1" libclang  (OV_VERSION pin in CI)
@@ -83,7 +95,7 @@ rm -f pyproject.toml.bak
 # Windows PowerShell equivalent:
 #   (Get-Content pyproject.toml) -replace '^name = "readrs"$', 'name = "readrs-openvino"' | Set-Content pyproject.toml
 
-maturin build --release --locked --no-default-features --features openvino-backend,pyo3/extension-module
+maturin build --release --locked --no-default-features --features openvino-backend,python,pyo3/extension-module
 ```
 
 CI verifies the rename before building and removes the `.bak` file. On Linux it

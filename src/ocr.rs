@@ -114,6 +114,8 @@ struct RecWorker {
 }
 
 #[cfg(feature = "ort-backend")]
+// The model/label fields feed the Python `config` getter, which is feature-gated.
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 pub struct Engine {
     det_model: String,
     rec_model: String,
@@ -151,6 +153,7 @@ pub struct Engine {
 /// Interleaved RGB u8 image. The PP-OCR networks expect BGR channel *planes*
 /// (cv2.imread order); the flip happens at NCHW tensor-fill time (plane `c`
 /// reads interleaved channel `2 - c`), so no pixel-swap pass is ever needed.
+#[derive(Debug)]
 pub struct ImageRgb {
     pub w: usize,
     pub h: usize,
@@ -330,6 +333,7 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "python")]
     pub fn settings(&self) -> Vec<(&'static str, usize)> {
         vec![
             ("threads", self.threads),
@@ -352,6 +356,7 @@ impl Engine {
         ]
     }
 
+    #[cfg(feature = "python")]
     pub fn model_names(&self) -> Vec<(&'static str, String)> {
         vec![
             ("det_model_size", self.det_model.clone()),
@@ -359,6 +364,7 @@ impl Engine {
         ]
     }
 
+    #[cfg(feature = "python")]
     pub fn det_settings(&self) -> Vec<(&'static str, f64)> {
         vec![
             ("det_thresh", self.det_thresh as f64),

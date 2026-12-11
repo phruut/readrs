@@ -1,13 +1,15 @@
 //! Engine construction and the ORT/OpenVINO dispatch behind `OcrEngine`.
 
-use crate::bindings::RawResult;
+use crate::error::OcrError;
 use crate::hardware;
+#[cfg(feature = "python")]
 use crate::input::{raw_to_image, RawInput};
 use crate::layout;
 use crate::ocr;
 #[cfg(feature = "ort-backend")]
 use crate::ocr::Engine;
 use crate::ocr::ImageRgb;
+use crate::output::{OcrLine, OcrOutput, RecognizedText};
 #[cfg(feature = "openvino-backend")]
 use crate::ov_backend;
 use crate::preprocess;
@@ -18,9 +20,9 @@ use crate::weights::{
 use crate::weights::{cache_root, check_size, resolve_cache_dir, resolve_model_dir};
 #[cfg(feature = "ort-backend")]
 use crate::weights::{resolve_det, resolve_rec};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
-use pyo3::prelude::*;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+#[cfg(feature = "python")]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Hard caps for user-supplied resource budgets. Constructor values above
 /// these fail with `ValueError`; env values warn and clamp instead.
@@ -42,13 +44,25 @@ pub(crate) type EngineParts = (
 /// wheel: ORT in the default wheel, OpenVINO in the `readrs-openvino`
 /// wheel (`--no-default-features --features openvino-backend`). Enabling both
 /// features at once is possible for local A/B builds.
+#[cfg_attr(
+    not(any(feature = "ort-backend", feature = "openvino-backend")),
+    allow(dead_code)
+)]
 pub(crate) enum BackendEngine {
     #[cfg(feature = "ort-backend")]
     Ort(Engine),
     #[cfg(feature = "openvino-backend")]
     Ov(ov_backend::OvEngine),
+    // Keeps the matches exhaustive so an unsupported build reports the
+    // `compile_error!` in lib.rs instead of six E0004 errors.
+    #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
+    Unsupported,
 }
 
+#[cfg_attr(
+    not(any(feature = "ort-backend", feature = "openvino-backend")),
+    allow(unused_variables)
+)]
 impl BackendEngine {
     pub(crate) fn workers(&self) -> Arc<rayon::ThreadPool> {
         match self {
@@ -56,6 +70,8 @@ impl BackendEngine {
             BackendEngine::Ort(e) => e.workers.clone(),
             #[cfg(feature = "openvino-backend")]
             BackendEngine::Ov(e) => e.workers.clone(),
+            #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
+            BackendEngine::Unsupported => unreachable!("readrs requires a backend feature"),
         }
     }
 
@@ -65,6 +81,8 @@ impl BackendEngine {
             BackendEngine::Ort(e) => e.run(img).map_err(|e| e.to_string()),
             #[cfg(feature = "openvino-backend")]
             BackendEngine::Ov(e) => e.run(img),
+            #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
+            BackendEngine::Unsupported => unreachable!("readrs requires a backend feature"),
         }
     }
 
@@ -74,6 +92,8 @@ impl BackendEngine {
             BackendEngine::Ort(e) => e.run_many(images).map_err(|e| e.to_string()),
             #[cfg(feature = "openvino-backend")]
             BackendEngine::Ov(e) => e.run_many(images),
+            #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
+            BackendEngine::Unsupported => unreachable!("readrs requires a backend feature"),
         }
     }
 
@@ -83,6 +103,8 @@ impl BackendEngine {
             BackendEngine::Ort(e) => e.rec(crops).map_err(|e| e.to_string()),
             #[cfg(feature = "openvino-backend")]
             BackendEngine::Ov(e) => e.rec(crops),
+            #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
+            BackendEngine::Unsupported => unreachable!("readrs requires a backend feature"),
         }
     }
 
@@ -92,6 +114,8 @@ impl BackendEngine {
             BackendEngine::Ort(e) => e.det(img).map_err(|e| e.to_string()),
             #[cfg(feature = "openvino-backend")]
             BackendEngine::Ov(e) => e.det(img),
+            #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
+            BackendEngine::Unsupported => unreachable!("readrs requires a backend feature"),
         }
     }
 
@@ -101,33 +125,44 @@ impl BackendEngine {
             BackendEngine::Ort(e) => e.set_input_limits(det_min, rec_min),
             #[cfg(feature = "openvino-backend")]
             BackendEngine::Ov(e) => e.set_input_limits(det_min, rec_min),
+            #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
+            BackendEngine::Unsupported => unreachable!("readrs requires a backend feature"),
         }
     }
 
+    #[cfg(feature = "python")]
     pub(crate) fn settings(&self) -> Vec<(&'static str, usize)> {
         match self {
             #[cfg(feature = "ort-backend")]
             BackendEngine::Ort(e) => e.settings(),
             #[cfg(feature = "openvino-backend")]
             BackendEngine::Ov(e) => e.settings(),
+            #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
+            BackendEngine::Unsupported => unreachable!("readrs requires a backend feature"),
         }
     }
 
+    #[cfg(feature = "python")]
     pub(crate) fn model_names(&self) -> Vec<(&'static str, String)> {
         match self {
             #[cfg(feature = "ort-backend")]
             BackendEngine::Ort(e) => e.model_names(),
             #[cfg(feature = "openvino-backend")]
             BackendEngine::Ov(e) => e.model_names(),
+            #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
+            BackendEngine::Unsupported => unreachable!("readrs requires a backend feature"),
         }
     }
 
+    #[cfg(feature = "python")]
     pub(crate) fn det_settings(&self) -> Vec<(&'static str, f64)> {
         match self {
             #[cfg(feature = "ort-backend")]
             BackendEngine::Ort(e) => e.det_settings(),
             #[cfg(feature = "openvino-backend")]
             BackendEngine::Ov(e) => e.det_settings(),
+            #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
+            BackendEngine::Unsupported => unreachable!("readrs requires a backend feature"),
         }
     }
 }
@@ -210,11 +245,11 @@ pub(crate) fn debug_enabled() -> bool {
 
 /// Map a backend string to exactly one canonical label. The returned value is
 /// the single source of truth for `OcrEngine.backend` and `config["backend"]`.
-pub(crate) fn validate_backend(backend: &str) -> PyResult<&'static str> {
+pub(crate) fn validate_backend(backend: &str) -> Result<&'static str, OcrError> {
     match backend {
         "ort" => Ok("ort"),
         "ov" => Ok("ov"),
-        other => Err(PyValueError::new_err(format!(
+        other => Err(OcrError::invalid_argument(format!(
             "unknown backend {other:?}; expected 'ort' or 'ov'"
         ))),
     }
@@ -247,8 +282,8 @@ pub(crate) fn new_engine(
     model_size: &str,
     det_model_size: Option<&str>,
     rec_model_size: Option<&str>,
-    model_dir: Option<&str>,
-    cache_dir: Option<&str>,
+    model_dir: Option<&std::path::Path>,
+    cache_dir: Option<&std::path::Path>,
     threads: Option<usize>,
     rec_batch: Option<usize>,
     det_max_side: Option<i64>,
@@ -260,7 +295,7 @@ pub(crate) fn new_engine(
     det_max_candidates: Option<usize>,
     text_score: Option<f32>,
     det_use_dilation: Option<bool>,
-) -> PyResult<EngineParts> {
+) -> Result<EngineParts, OcrError> {
     // sizes first: a bad model_size must fail even when both per-side sizes
     // override it, and every knob is validated before any cache/download work
     check_size(model_size)?;
@@ -273,9 +308,13 @@ pub(crate) fn new_engine(
         ("rec_batch", rec_batch, MAX_REC_BATCH),
     ] {
         match value {
-            Some(0) => return Err(PyValueError::new_err(format!("{name} must be positive"))),
+            Some(0) => {
+                return Err(OcrError::invalid_argument(format!(
+                    "{name} must be positive"
+                )))
+            }
             Some(v) if v > cap => {
-                return Err(PyValueError::new_err(format!(
+                return Err(OcrError::invalid_argument(format!(
                     "{name} must be at most {cap}; got {v}"
                 )))
             }
@@ -283,7 +322,7 @@ pub(crate) fn new_engine(
         }
     }
     if det_max_side.is_some_and(|v| v > 0 && v < 32) || det_min_side.is_some_and(|v| v < 0) {
-        return Err(PyValueError::new_err(
+        return Err(OcrError::invalid_argument(
             "det_max_side must be at least 32 (or <=0 for 4000); det_min_side must be nonnegative",
         ));
     }
@@ -310,7 +349,7 @@ pub(crate) fn new_engine(
             _ => 320,
         });
     if !(64..=3200).contains(&width) {
-        return Err(PyValueError::new_err(format!(
+        return Err(OcrError::invalid_argument(format!(
             "rec_min_width must be between 64 and 3200; got {width}"
         )));
     }
@@ -318,7 +357,7 @@ pub(crate) fn new_engine(
         .or_else(|| env_float("OCR_DET_THRESH").map(|v| v as f32))
         .unwrap_or(ocr::DET_THRESH);
     if !(0.0..=1.0).contains(&det_thresh) {
-        return Err(PyValueError::new_err(
+        return Err(OcrError::invalid_argument(
             "det_thresh must be between 0.0 and 1.0",
         ));
     }
@@ -326,7 +365,7 @@ pub(crate) fn new_engine(
         .or_else(|| env_float("OCR_DET_UNCLIP_RATIO"))
         .unwrap_or(ocr::DET_UNCLIP_RATIO);
     if !(0.0..=5.0).contains(&det_unclip_ratio) {
-        return Err(PyValueError::new_err(
+        return Err(OcrError::invalid_argument(
             "det_unclip_ratio must be between 0.0 and 5.0",
         ));
     }
@@ -334,7 +373,7 @@ pub(crate) fn new_engine(
         .or_else(|| env_usize("OCR_DET_MAX_CANDIDATES"))
         .unwrap_or(ocr::DET_MAX_CANDIDATES);
     if !(1..=10000).contains(&det_max_candidates) {
-        return Err(PyValueError::new_err(
+        return Err(OcrError::invalid_argument(
             "det_max_candidates must be between 1 and 10000",
         ));
     }
@@ -342,7 +381,7 @@ pub(crate) fn new_engine(
         .or_else(|| env_float("OCR_TEXT_SCORE").map(|v| v as f32))
         .unwrap_or(ocr::TEXT_SCORE);
     if !(0.0..=1.0).contains(&text_score) {
-        return Err(PyValueError::new_err(
+        return Err(OcrError::invalid_argument(
             "text_score must be between 0.0 and 1.0",
         ));
     }
@@ -357,7 +396,7 @@ pub(crate) fn new_engine(
         .or_else(|| env_float("OCR_DET_BOX_THRESH").map(|v| v as f32))
         .unwrap_or(box_default);
     if !(0.0..=1.0).contains(&det_box_thresh) {
-        return Err(PyValueError::new_err(
+        return Err(OcrError::invalid_argument(
             "det_box_thresh must be between 0.0 and 1.0",
         ));
     }
@@ -403,13 +442,13 @@ pub(crate) fn new_engine(
             width,
         );
         #[cfg(not(feature = "openvino-backend"))]
-        return Err(PyRuntimeError::new_err(
+        return Err(OcrError::engine(
             "backend=\"ov\" needs a rebuild with `--features openvino-backend` \
              (plus OpenVINO native libs at build time)",
         ));
     }
     #[cfg(not(feature = "ort-backend"))]
-    return Err(PyRuntimeError::new_err(
+    return Err(OcrError::engine(
         "backend=\"ort\" is not available in this OpenVINO-only build; \
          install the default readrs wheel for ONNX Runtime",
     ));
@@ -439,7 +478,7 @@ pub(crate) fn new_engine(
                 pool,
                 det_max,
             )
-            .map_err(|e| PyRuntimeError::new_err(format!("failed to init OCR engine: {e}")))?,
+            .map_err(|e| OcrError::engine(format!("failed to init OCR engine: {e}")))?,
         );
         engine.set_input_limits(det_min_side, Some(width));
         let dir_str = dir.map(|p| p.to_string_lossy().into_owned());
@@ -456,7 +495,7 @@ pub(crate) fn new_engine(
 fn new_ov_engine(
     det_size: &str,
     rec_size: &str,
-    explicit_dir: Option<&str>,
+    explicit_dir: Option<&std::path::Path>,
     model_dir: Option<&std::path::Path>,
     cache_root: &std::path::Path,
     threads: usize,
@@ -471,7 +510,7 @@ fn new_ov_engine(
     det_use_dilation: bool,
     det_min_side: Option<i64>,
     rec_min_width: usize,
-) -> PyResult<EngineParts> {
+) -> Result<EngineParts, OcrError> {
     // Weights resolve local-first, then cache/download — same contract as
     // ONNX. Explicit `model_dir` beats `OV_IR_DIR` (constructor beats env),
     // which beats the `READRS_MODEL_DIR` fallback.
@@ -540,7 +579,7 @@ fn new_ov_engine(
             pool,
             det_max,
         )
-        .map_err(|e| PyRuntimeError::new_err(format!("failed to init OV engine: {e}")))?,
+        .map_err(|e| OcrError::engine(format!("failed to init OV engine: {e}")))?,
     );
     engine.set_input_limits(det_min_side, Some(rec_min_width));
     let dir_str = ir_dir.map(|d| d.to_string_lossy().into_owned());
@@ -575,11 +614,11 @@ fn ir_rec_assets(size: &str) -> (&'static str, &'static str) {
 /// cache/download (first OV use fetches the release IR once, like ONNX).
 #[cfg(feature = "openvino-backend")]
 fn resolve_ir_dir(
-    explicit: Option<&str>,
+    explicit: Option<&std::path::Path>,
     fallback: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
-    if let Some(raw) = explicit.filter(|s| !s.is_empty()) {
-        return Some(std::path::PathBuf::from(raw));
+    if let Some(path) = explicit.filter(|path| !path.as_os_str().is_empty()) {
+        return Some(path.to_path_buf());
     }
     if let Ok(raw) = std::env::var("OV_IR_DIR") {
         if !raw.is_empty() {
@@ -602,11 +641,11 @@ fn ir_file_resolved(
     filename: &str,
     asset: &str,
     cache_root: &std::path::Path,
-) -> PyResult<(std::path::PathBuf, Vec<u8>, &'static str)> {
+) -> Result<(std::path::PathBuf, Vec<u8>, &'static str), OcrError> {
     if let Some(path) = dir.map(|d| d.join(size).join(filename)) {
         if path.is_file() {
             let bytes = std::fs::read(&path).map_err(|e| {
-                PyRuntimeError::new_err(format!("failed to read local IR {}: {e}", path.display()))
+                OcrError::io(format!("failed to read local IR {}: {e}", path.display()))
             })?;
             return Ok((path, bytes, "local"));
         }
@@ -639,11 +678,28 @@ fn combine_sources(a: &'static str, b: &'static str) -> &'static str {
     }
 }
 
+pub(crate) fn run_ocr_image(
+    engine: &Mutex<BackendEngine>,
+    img: ImageRgb,
+    opts: preprocess::PreOpts,
+) -> Result<OcrOutput, String> {
+    // Preprocessing may resize/rotate the image; `transform` maps detected boxes
+    // back to the ORIGINAL image coordinates so returned bounds stay aligned.
+    let workers = lock_engine(engine)?.workers();
+    let (img, transform) = workers.install(|| preprocess::preprocess(img, &opts));
+    let mut eng = lock_engine(engine)?;
+    let res = eng.run(&img)?;
+    drop(eng);
+    Ok(finish_ocr(res, transform))
+}
+
+/// Python wrapper: decode one raw input, then run the pure image path.
+#[cfg(feature = "python")]
 pub(crate) fn run_ocr(
     engine: &Mutex<BackendEngine>,
     raw: &RawInput,
     opts: preprocess::PreOpts,
-) -> Result<RawResult, String> {
+) -> Result<OcrOutput, String> {
     let dbg = debug_enabled();
     let t0 = std::time::Instant::now();
     let img = raw_to_image(raw)?;
@@ -655,17 +711,10 @@ pub(crate) fn run_ocr(
             t0.elapsed().as_secs_f64()
         );
     }
-    // Preprocessing may resize/rotate the image; `transform` maps detected boxes
-    // back to the ORIGINAL image coordinates so returned bounds stay aligned.
-    let workers = lock_engine(engine)?.workers();
-    let (img, transform) = workers.install(|| preprocess::preprocess(img, &opts));
-    let mut eng = lock_engine(engine)?;
-    let res = eng.run(&img)?;
-    drop(eng);
-    Ok(finish_ocr(res, transform))
+    run_ocr_image(engine, img, opts)
 }
 
-fn finish_ocr(res: Vec<ocr::OcrResult>, transform: preprocess::Transform) -> RawResult {
+fn finish_ocr(res: Vec<ocr::OcrResult>, transform: preprocess::Transform) -> OcrOutput {
     let dbg = debug_enabled();
     let tl = std::time::Instant::now();
     // Text/layout run in the (straightened, scaled) preprocessed space.
@@ -675,68 +724,130 @@ fn finish_ocr(res: Vec<ocr::OcrResult>, transform: preprocess::Transform) -> Raw
         eprintln!("[dbg] layout: {:.3}s", tl.elapsed().as_secs_f64());
     }
     // Bounds are mapped back to original-image coordinates for the caller.
-    let items = bounds
+    let lines = bounds
         .into_iter()
-        .map(|(i, b)| {
-            let mapped = transform.clamp_mapped(transform.map_box([
+        .map(|(index, b)| {
+            let bounds = transform.clamp_mapped(transform.map_box([
                 b.top_left[0],
                 b.top_left[1],
                 b.bottom_right[0],
                 b.bottom_right[1],
             ]));
-            (
-                i,
-                [mapped[0], mapped[1]],
-                [mapped[2], mapped[3]],
-                b.text,
-                b.confidence,
-            )
+            OcrLine {
+                index,
+                text: b.text,
+                confidence: b.confidence,
+                bounds,
+            }
         })
         .collect();
-    (text, structured, items)
+    OcrOutput {
+        text,
+        structured_text: structured,
+        lines,
+    }
 }
 
-/// Decode bounded windows in parallel, then share recognition work across pages.
-/// Array inputs skip decoding; bytes decode here without the GIL.
+/// Preprocess and run one already-decoded window, sharing recognition workers.
+fn run_batch_images(
+    engine: &Mutex<BackendEngine>,
+    images: Vec<ImageRgb>,
+    opts: preprocess::PreOpts,
+) -> Result<Vec<OcrOutput>, String> {
+    use rayon::prelude::*;
+    let workers = lock_engine(engine)?.workers();
+    let prepared: Vec<_> = workers.install(|| {
+        images
+            .into_par_iter()
+            .map(|img| preprocess::preprocess(img, &opts))
+            .collect()
+    });
+    let (imgs, transforms): (Vec<_>, Vec<_>) = prepared.into_iter().unzip();
+    let results = lock_engine(engine)?.run_many(&imgs)?;
+    Ok(workers.install(|| {
+        results
+            .into_par_iter()
+            .zip(transforms)
+            .map(|(res, tr)| finish_ocr(res, tr))
+            .collect::<Vec<_>>()
+    }))
+}
+
+/// Run already-decoded images in bounded windows, preserving order.
+pub(crate) fn run_ocr_batch_images(
+    engine: &Mutex<BackendEngine>,
+    images: Vec<ImageRgb>,
+    opts: preprocess::PreOpts,
+    batch_size: usize,
+) -> Result<Vec<OcrOutput>, String> {
+    if batch_size == 0 {
+        return Err("batch_size must be positive".to_string());
+    }
+    let mut output = Vec::with_capacity(images.len());
+    let mut iter = images.into_iter();
+    loop {
+        let chunk: Vec<ImageRgb> = iter.by_ref().take(batch_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        output.extend(run_batch_images(engine, chunk, opts)?);
+    }
+    Ok(output)
+}
+
+/// Python wrapper: decode bounded windows in parallel, then share recognition
+/// work across pages. Array inputs skip decoding; bytes decode here without the
+/// GIL.
+#[cfg(feature = "python")]
 pub(crate) fn run_ocr_batch(
     engine: &Mutex<BackendEngine>,
     raws: &[RawInput],
     opts: preprocess::PreOpts,
     batch_size: usize,
-) -> Result<Vec<RawResult>, String> {
+) -> Result<Vec<OcrOutput>, String> {
     use rayon::prelude::*;
+    if batch_size == 0 {
+        return Err("batch_size must be positive".to_string());
+    }
     let workers = lock_engine(engine)?.workers();
     let mut output = Vec::with_capacity(raws.len());
     for chunk in raws.chunks(batch_size) {
-        let prepared: Result<Vec<_>, String> = workers.install(|| {
+        let imgs: Result<Vec<ImageRgb>, String> = workers.install(|| {
             chunk
                 .par_iter()
                 .enumerate()
                 .map(|(i, raw)| {
-                    let img = raw_to_image(raw)
-                        .map_err(|e| format!("image {}: {e}", output.len() + i))?;
-                    Ok(preprocess::preprocess(img, &opts))
+                    raw_to_image(raw).map_err(|e| format!("image {}: {e}", output.len() + i))
                 })
                 .collect()
         });
-        let (imgs, transforms): (Vec<_>, Vec<_>) = prepared?.into_iter().unzip();
-        let results = lock_engine(engine)?.run_many(&imgs)?;
-        output.extend(workers.install(|| {
-            results
-                .into_par_iter()
-                .zip(transforms)
-                .map(|(res, tr)| finish_ocr(res, tr))
-                .collect::<Vec<_>>()
-        }));
+        output.extend(run_batch_images(engine, imgs?, opts)?);
     }
     Ok(output)
 }
 
-/// Decode crops and read each one in order; `(text, confidence)` per crop, unfiltered.
+/// Recognize already-decoded crops in order. Every read is returned.
+pub(crate) fn run_rec_images(
+    engine: &Mutex<BackendEngine>,
+    images: &[ImageRgb],
+) -> Result<Vec<RecognizedText>, String> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    lock_engine(engine)?.rec(images).map(|reads| {
+        reads
+            .into_iter()
+            .map(|(text, confidence)| RecognizedText { text, confidence })
+            .collect()
+    })
+}
+
+/// Python wrapper: decode crops, then read each one in order.
+#[cfg(feature = "python")]
 pub(crate) fn run_rec(
     engine: &Mutex<BackendEngine>,
     raws: &[RawInput],
-) -> Result<Vec<(String, f32)>, String> {
+) -> Result<Vec<RecognizedText>, String> {
     use rayon::prelude::*;
     if raws.is_empty() {
         return Ok(Vec::new());
@@ -748,29 +859,41 @@ pub(crate) fn run_rec(
             .map(|(i, raw)| raw_to_image(raw).map_err(|e| format!("crop {i}: {e}")))
             .collect()
     });
-    lock_engine(engine)?.rec(&imgs?)
+    run_rec_images(engine, &imgs?)
 }
 
-/// Detect text boxes without recognizing; boxes are in source-image coordinates.
+/// Detect text boxes in one owned image without recognizing.
+pub(crate) fn run_det_image(
+    engine: &Mutex<BackendEngine>,
+    img: &ImageRgb,
+) -> Result<Vec<[i32; 4]>, String> {
+    lock_engine(engine)?.det(img)
+}
+
+/// Python wrapper: decode one raw input, then detect.
+#[cfg(feature = "python")]
 pub(crate) fn run_det(
     engine: &Mutex<BackendEngine>,
     raw: &RawInput,
 ) -> Result<Vec<[i32; 4]>, String> {
     let img = raw_to_image(raw)?;
-    lock_engine(engine)?.det(&img)
+    run_det_image(engine, &img)
 }
 
 // ---- module-level convenience using a lazily-built default engine ----
+#[cfg(feature = "python")]
 static DEFAULT_ENGINE: OnceLock<Mutex<BackendEngine>> = OnceLock::new();
+#[cfg(feature = "python")]
 static DEFAULT_INIT: Mutex<()> = Mutex::new(());
 
-pub(crate) fn default_engine() -> PyResult<&'static Mutex<BackendEngine>> {
+#[cfg(feature = "python")]
+pub(crate) fn default_engine() -> Result<&'static Mutex<BackendEngine>, OcrError> {
     if let Some(e) = DEFAULT_ENGINE.get() {
         return Ok(e);
     }
     let _init = DEFAULT_INIT
         .lock()
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        .map_err(|e| OcrError::engine(e.to_string()))?;
     if let Some(e) = DEFAULT_ENGINE.get() {
         return Ok(e);
     }

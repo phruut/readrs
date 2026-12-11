@@ -41,10 +41,10 @@ Repository = "https://github.com/phruut/readrs"
 [tool.maturin]
 module-name = "readrs"
 python-source = "python"
-# Wheels are pyo3 extension modules. This is intentionally not a default Cargo
-# feature so `cargo test` links libpython; note maturin ignores this list when
-# a build passes `--features` on the CLI (CI repeats it there explicitly).
-features = ["pyo3/extension-module"]
+# Wheels are pyo3 extension modules. Neither feature is a Cargo default so a
+# plain `cargo build` stays Python-free; note maturin ignores this list when a
+# build passes `--features` on the CLI (CI repeats both there explicitly).
+features = ["python", "pyo3/extension-module"]
 strip = true
 # OpenVINO wheel (`--no-default-features --features openvino-backend`):
 # build.rs stages the vendored CPU runtime flat into $OUT_DIR, and this include

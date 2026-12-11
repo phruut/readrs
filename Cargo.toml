@@ -2,26 +2,49 @@
 name = "readrs"
 version = "2.0.0"
 edition = "2021"
+# `ort-sys` requires 1.88, and `slice::as_chunks` in src/api.rs is stable
+# since 1.88.
+rust-version = "1.88"
 license = "MIT"
 description = "readrs: fast CPU OCR for PaddleOCR PP-OCRv6 models, with Python bindings and ONNX Runtime or OpenVINO inference."
 repository = "https://github.com/phruut/readrs"
+documentation = "https://docs.rs/readrs"
+readme = "README.md"
+keywords = ["ocr", "paddleocr", "onnxruntime", "openvino", "text-recognition"]
+categories = ["computer-vision", "multimedia::images"]
 # Models are optional at build time. The default wheel bundles nothing
 # (code-only); sizes load from `model_dir`, the local cache, or a one-time
 # download from the GitHub release. Build with `--features bundled-tiny`,
 # `bundled-small`, `bundled-medium`, or `bundled-all` for self-contained wheels
 # from a git clone; the release source archive leaves out the `.onnx` weights.
-include = ["/src/**/*", "/models/**/char_dict.json", "/models/models.json", "/build.rs", "/build-support/**/*.rs", "/README.md", "/docs/**/*.md", "/benchmarks/**/*.py", "/benchmarks/results/*.jsonl", "/benchmarks/results/*.log", "/pyproject.toml", "/python/**/*.py", "/LICENSE", "/THIRD_PARTY_LICENSES.md", "/licenses/*.txt", "/tests/fixtures/document.png", "/tests/fixtures/labels.png", "/tests/fixtures/long-line.png"]
+include = ["/src/**/*", "/models/**/char_dict.json", "/models/models.json", "/build.rs", "/build-support/**/*.rs", "/README.md", "/docs/**/*.md", "/examples/**/*.rs", "/tests/*.rs", "/benchmarks/**/*.py", "/benchmarks/results/*.jsonl", "/benchmarks/results/*.log", "/pyproject.toml", "/python/**/*.py", "/LICENSE", "/THIRD_PARTY_LICENSES.md", "/licenses/*.txt", "/tests/fixtures/document.png", "/tests/fixtures/labels.png", "/tests/fixtures/long-line.png"]
 
 [lib]
 name = "readrs"
 crate-type = ["cdylib", "rlib"]
 
+# The integration test OCRs ONNX weights through the public API, so it is an
+# ORT-backend test. Without this gate an OV-only build starts the test binary
+# and fails to load the OpenVINO DLLs before the ignored test can return.
+[[test]]
+name = "rust_api"
+required-features = ["ort-backend"]
+
 [features]
-# Default wheel: ONNX Runtime only. The OpenVINO wheel is built with
-# `--no-default-features --features openvino-backend` so each release wheel
-# ships exactly one runtime; enabling both together is for local A/B builds.
+# Default build: pure Rust library with ONNX Runtime. The OpenVINO wheel is
+# built with `--no-default-features --features openvino-backend` so each release
+# wheel ships exactly one runtime; enabling both together is for local A/B
+# builds.
 default = ["ort-backend"]
 ort-backend = ["dep:ort"]
+# Python bindings are opt-in. The wheel enables this plus
+# `pyo3/extension-module`; a plain `cargo build` stays free of PyO3, numpy and
+# libpython.
+python = ["dep:pyo3", "dep:numpy", "glibc-compat"]
+# Older-glibc symbol shims for the prebuilt ONNX Runtime used by the wheel.
+# Linux-only in effect; off by default so the rlib does not interpose glibc
+# symbols in downstream binaries.
+glibc-compat = []
 bundled-tiny = []
 bundled-small = []
 bundled-medium = []
@@ -31,19 +54,20 @@ bundled-all = ["bundled-tiny", "bundled-small", "bundled-medium"]
 # default builds never compile it.
 openvino-backend = ["dep:openvino", "dep:openvino-sys"]
 # Extension-module linkage: skips libpython on Linux/macOS. Deliberately NOT a
-# default feature, because `cargo test` needs a test binary that links libpython
-# (pyo3 only links it when extension-module is off). Wheel builds enable it:
-# maturin reads `features = ["pyo3/extension-module"]` from pyproject.toml, and
-# CI invocations that pass their own `--features` must repeat it explicitly
-# (maturin ignores the pyproject list whenever the CLI provides features).
-extension-module = ["pyo3/extension-module"]
+# default feature, because `cargo test --features python` needs a test binary
+# that links libpython (pyo3 only links it when extension-module is off). Wheel
+# builds enable it: maturin reads `features = ["python", "pyo3/extension-module"]`
+# from pyproject.toml, and CI invocations that pass their own `--features` must
+# repeat both explicitly (maturin ignores the pyproject list whenever the CLI
+# provides features).
+extension-module = ["python", "pyo3/extension-module"]
 
 [dependencies]
-# `extension-module` is a crate feature here (see [features]), not a default
-# dependency feature: tests must link libpython, wheels must not. The abi3
-# floor stays always-on so abi3 and extension-module cannot drift apart.
-pyo3 = { version = "0.23", features = ["abi3-py38"] }
-numpy = "0.23"
+# Optional so the default crate has no Python dependency. The abi3 floor stays
+# always-on when the feature is enabled, so abi3 and extension-module cannot
+# drift apart.
+pyo3 = { version = "0.23", features = ["abi3-py38"], optional = true }
+numpy = { version = "0.23", optional = true }
 # default features minus `tls-native` (which pulls openssl-sys and breaks
 # dependency-free cross-platform wheel builds); use rustls for the model
 # downloader instead. Optional so the OpenVINO wheel can leave ONNX Runtime
