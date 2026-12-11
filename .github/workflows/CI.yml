@@ -471,7 +471,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - runner: macos-14      # apple silicon
+          - runner: macos-15      # apple silicon
             target: aarch64
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -512,7 +512,7 @@ jobs:
   # against the pinned pip layout; this job is the release gate for them.
   macos-ov:
     if: github.event_name != 'push' || github.ref_type == 'tag'
-    runs-on: macos-14      # apple silicon
+    runs-on: macos-15      # apple silicon
     timeout-minutes: 45
     strategy:
       matrix:
