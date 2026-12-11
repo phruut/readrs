@@ -72,7 +72,7 @@ numpy = { version = "0.23", optional = true }
 # dependency-free cross-platform wheel builds); use rustls for the model
 # downloader instead. Optional so the OpenVINO wheel can leave ONNX Runtime
 # (and its binaries) out entirely.
-ort = { version = "=2.0.0-rc.13", default-features = false, optional = true, features = [
+ort = { version = "=2.0.0-rc.15", default-features = false, optional = true, features = [
     "std",
     "ndarray",
     "tracing",

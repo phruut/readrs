@@ -10,7 +10,26 @@ use ort::session::Session;
 #[cfg(feature = "ort-backend")]
 use ort::value::TensorRef;
 #[cfg(feature = "ort-backend")]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// The process-wide ONNX Runtime environment. `ort` 2.0.0-rc.15 requires an
+/// explicit `Environment` for every session, and ORT allows only one per
+/// process. Build it once and share it across engines and threads.
+#[cfg(feature = "ort-backend")]
+fn environment() -> ort::Result<&'static ort::environment::Environment> {
+    static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    if let Some(env) = ENV.get() {
+        return Ok(env);
+    }
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(env) = ENV.get() {
+        return Ok(env);
+    }
+    let env = ort::init().with_name("readrs").build()?;
+    Ok(ENV.get_or_init(|| env))
+}
 
 // ---- detection params (from PP-OCRv6 *_det inference.yml) ----
 pub const DET_THRESH: f32 = 0.2;
@@ -189,12 +208,13 @@ impl Engine {
         let prepack = crate::engine::env_bool("OCR_PREPACK").unwrap_or(true);
         let rec_spin = crate::engine::env_bool("OCR_REC_SPIN").unwrap_or(true);
         let det_spin = crate::engine::env_bool("OCR_DET_SPIN").unwrap_or(true);
+        let env = environment()?;
         let build = |bytes: &[u8],
                      t: usize,
                      spin: bool,
                      pw: Option<&ort::session::builder::PrepackedWeights>|
          -> ort::Result<Session> {
-            let mut b = Session::builder()?
+            let mut b = Session::builder(env)?
                 .with_optimization_level(GraphOptimizationLevel::Level3)?
                 .with_memory_pattern(mempat)?
                 .with_intra_op_spinning(spin)?

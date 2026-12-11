@@ -92,7 +92,7 @@ the right and CTC ignores trailing blanks, so the text is unchanged. Narrower
 compiled model, with more startup time and memory. Add them only with measured
 latency data.
 
-The ONNX Runtime build links ONNX Runtime 1.28.0. `readrs.__runtime_build__`
+The ONNX Runtime build links ONNX Runtime 1.31.0. `readrs.__runtime_build__`
 reports the linked runtime.
 
 ## Models and offline use

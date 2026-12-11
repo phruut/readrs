@@ -83,10 +83,10 @@ def test_ci_lint_scope_and_clippy_targets():
 def test_ci_weekly_asset_check_and_python38_floor():
     text = _ci()
     assert re.search(r"schedule:\n(?:.*\n){1,6}?\s*- cron:", text)
-    assert (
-        "verify_model_manifest.py --base-url "
-        "https://github.com/phruut/readrs/releases/download" in text
-    )
+    assets = _job_block("model-assets-check")
+    assert 'gh release download "$tag"' in assets
+    assert "GH_TOKEN: ${{ github.token }}" in assets
+    assert "scripts/verify_model_manifest.py models-release" in assets
     assert "python-version: \"3.8\"" in _job_block("python38")
     assert "runs-on: ubuntu-22.04" in _job_block("python38")
     # The download checks stay tag-only; the schedule covers asset hashes.

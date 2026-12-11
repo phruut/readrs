@@ -53,7 +53,8 @@ def _fixture(name):
 @requires_ort
 def test_bundled_runtime():
     # Verify the linked native runtime, not just the Rust crate/package version.
-    assert "1.28.0" in readrs.__runtime_build__
+    # `ort` 2.0.0-rc.15 ships ONNX Runtime 1.31.0.
+    assert "1.31.0" in readrs.__runtime_build__
 
 
 def _big():
