@@ -1,29 +1,30 @@
 # readrs
 
-CPU OCR for Rust and Python 3.8+. PaddleOCR's PP-OCRv6 detector and recognizer
-in a Rust library, with Python bindings as an optional feature, running on ONNX
-Runtime or OpenVINO. No OpenCV, PaddlePaddle, or Python inference package.
+CPU OCR for Rust and Python 3.8+. readrs runs PaddleOCR's PP-OCRv6 detector and
+recognizer on ONNX Runtime or OpenVINO. The pipeline is Rust; the build has no
+OpenCV, PaddlePaddle, or Python inference dependency.
 
 ## Features
 
-- **Rust and Python.** The `readrs` crate exposes `Engine` and `EngineOptions`;
-  the wheel keeps the same engine behind `OcrEngine`.
-- **PP-OCRv6 det + rec.** `tiny`, `small`, `medium`, and mixed sizes per engine.
-- **One engine, two surfaces.** Rust `Engine` with `ocr`, `ocr_bytes`,
-  `ocr_batch`, `detect`, `recognize` and `prepare`; Python `ocr`, `ocr_batch`,
-  `det`, `rec`, `prepare` and `ocr_base64`.
-- **Rust image views.** Borrowed RGB, RGBA, BGRA, or gray pixels; no copy.
-- **Python inputs.** Bytes, base64, or C-contiguous `uint8` arrays; no codec
-  round-trip for arrays. `prepare(..., return_array=True)` returns an array.
-- **Two text views.** `text` in reading order, `structured_text` preserving
-  columns and indentation, plus per-line boxes and confidence.
-- **Rust preprocessing.** `resize`, `denoise`, `deskew`, `binarize`; boxes are
-  mapped back to the source coordinates.
-- **CPU scheduling.** Physical-core discovery, process affinity and
-  independent per-engine budgets.
-- **Code-only wheels.** Weight resolution local -> bundled -> cache -> download;
-  `bundled-*` cargo features embed weights.
-- **Prebuilt wheels.** Linux, Windows and macOS; per-wheel platform matrix in
+- `Engine` and `EngineOptions` in Rust, `OcrEngine` in Python, over the same
+  pipeline.
+- Rust methods: `ocr`, `ocr_bytes`, `ocr_batch`, `detect`, `recognize`,
+  `prepare`. Python methods: `ocr`, `ocr_batch`, `det`, `rec`, `prepare`,
+  `ocr_base64`.
+- PP-OCRv6 detection and recognition at `tiny`, `small`, `medium`, and mixed
+  sizes per engine.
+- Borrowed RGB, RGBA, BGRA, or gray pixel views in Rust, read without a copy.
+- Python input as bytes, base64, or C-contiguous `uint8` arrays; arrays avoid
+  the codec round trip. `prepare(..., return_array=True)` returns an array.
+- `text` in reading order, `structured_text` keeping columns and indentation,
+  and a box with confidence per line.
+- Rust preprocessing: `resize`, `denoise`, `deskew`, `binarize`, with boxes
+  mapped back to source coordinates.
+- CPU scheduling over physical cores: process affinity and independent
+  per-engine budgets.
+- Wheels ship without weights. Resolution is local, bundled, cache, then
+  download; `bundled-*` cargo features embed weights.
+- Prebuilt wheels for Linux, Windows, and macOS; the per-wheel matrix is in
   [docs/install.md](docs/install.md).
 
 ## Install
@@ -34,9 +35,9 @@ Runtime or OpenVINO. No OpenCV, PaddlePaddle, or Python inference package.
 cargo add readrs
 ```
 
-The default feature is ONNX Runtime. The first engine construction downloads the
-tiny model once unless `model_dir` or `READRS_MODEL_DIR` points at local
-weights. The crate is documented in [docs/rust.md](docs/rust.md).
+ONNX Runtime is the default feature. Unless `model_dir` or `READRS_MODEL_DIR`
+points at local weights, the first `Engine` construction downloads the tiny
+model once. The crate API is documented in [docs/rust.md](docs/rust.md).
 
 ### Python
 
@@ -54,14 +55,14 @@ pip install <wheel-file>
 | `readrs-<version>-...whl` | ONNX Runtime | about 9 MB |
 | `readrs_openvino-<version>-...whl` | OpenVINO | about 20 MB (65 MB installed) |
 
-Both wheels bundle their runtime; neither pulls `onnxruntime` or `openvino` from
-Python. The ONNX Runtime wheel is the default. The OpenVINO wheel is optional
-and not faster on every CPU. Platform matrix, glibc floors and the measured
-comparison are in [docs/install.md](docs/install.md).
+Both wheels bundle their runtime; neither pulls `onnxruntime` or `openvino`
+from Python. The ONNX Runtime wheel is the default. The OpenVINO wheel is
+optional and not faster on every CPU. The platform matrix, glibc floors, and
+the measured comparison are in [docs/install.md](docs/install.md).
 
-**Install exactly one readrs wheel per environment.** Both wheels ship the same
-`readrs` package and overwrite each other's extension; uninstall one before
-installing the other.
+Both wheels ship the same `readrs` package and overwrite each other's
+extension, so install one per environment and uninstall one before installing
+the other.
 
 ## Quick start
 
@@ -82,8 +83,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Reuse one engine for repeated calls. See [docs/rust.md](docs/rust.md) for
-`ImageView`, batching, preprocessing, models and errors.
+One `Engine` serves many calls. `ImageView`, batching, preprocessing, model
+resolution, and errors are in [docs/rust.md](docs/rust.md).
 
 ### Python
 
@@ -97,7 +98,7 @@ for box in result["bounds"].values():
     print(box["text"], box["confidence"])
 ```
 
-Reuse an engine for repeated calls:
+An `OcrEngine` keeps one engine for repeated calls:
 
 ```python
 from readrs import OcrEngine
@@ -107,8 +108,8 @@ result = engine.ocr(image_bytes)
 results = engine.ocr_batch([page1, page2], batch_size=4)
 ```
 
-Phone photos are oriented from their EXIF tag by default. Pass
-`auto_orient=False` to OCR the stored pixels instead.
+Images are oriented from their EXIF tag by default; `auto_orient=False` reads
+the stored pixels.
 
 ## Result
 
@@ -130,8 +131,8 @@ Phone photos are oriented from their EXIF tag by default. Pass
 `bounds` is keyed `0..n-1` in detection order (boxes sorted top-to-bottom,
 left-to-right on near-equal lines). `text` is the reconstructed reading order,
 which resolves columns differently, so it need not follow the key order.
-`text` and `bounds` match the
-`paddle-ocr-api` JSON contract. See [docs/api.md](docs/api.md).
+`text` and `bounds` match the `paddle-ocr-api` JSON contract. See
+[docs/api.md](docs/api.md).
 
 The Rust API returns the same values as `OcrOutput { text, structured_text,
 lines }`, where each `OcrLine` has `index`, `text`, `confidence` and `bounds`.
@@ -150,7 +151,9 @@ download. The default cache is `.../readrs/v<version>`; `cache_dir`
 (`READRS_CACHE_DIR`) overrides it. `engine.config` reports the source per
 model. Official downloads are checked against a pinned SHA-256 before they are
 cached. The Rust crate uses the same layout and resolution order; see
-[docs/rust.md](docs/rust.md#models). Local layout:
+[docs/rust.md](docs/rust.md#models).
+
+A local `model_dir` holds:
 
 ```
 {model_dir}/{size}/det.onnx
@@ -161,27 +164,27 @@ cached. The Rust crate uses the same layout and resolution order; see
 OpenVINO reads `det.xml`, `det.bin`, `rec.xml`, `rec.bin` from the same
 folders. Bundled weights are ORT-only: `--features bundled-tiny`,
 `bundled-small`, `bundled-medium` or `bundled-all` embed ONNX weights only with
-the `ort-backend` feature; the OpenVINO backend uses IR files instead. A bundled
-build needs a git clone because the source archive (sdist) ships only the
-character dictionaries, not the `.onnx` weights. See
+the `ort-backend` feature; the OpenVINO backend uses IR files instead. A
+bundled build needs a git clone because the source archive (sdist) ships only
+the character dictionaries, not the `.onnx` weights. See
 [docs/development.md](docs/development.md).
 
-## How it works
+## Pipeline
 
-The detector runs the PP-OCRv6 detection model on a resized image, turns the
-detection map into quadrilateral boxes, and crops from the working image (the
-resized image when `resize=True`); bounds are mapped back to the original
+The detector runs the PP-OCRv6 detection model on a resized image and turns the
+detection map into quadrilateral boxes. It crops from the working image (the
+resized image when `resize=True`) and maps the bounds back to the original
 input. The recognizer reads each crop and decodes the character sequence. A
-layout pass rebuilds reading order and `structured_text`. The Python layer only
+layout pass rebuilds reading order and `structured_text`. The Python layer
 marshals input and output; the crate runs the image pipeline and
 post-processing.
 
 ## Performance
 
-Local measurements, benchmark harnesses and the changes behind them are in
+Measurements, benchmark harnesses, and the changes behind them are in
 [docs/performance.md](docs/performance.md). The committed harnesses target
-ONNX Runtime; OpenVINO numbers are labeled where they are not reproducible from
-the repo.
+ONNX Runtime; OpenVINO numbers are labeled where the repo cannot reproduce
+them.
 
 ## Docs
 
