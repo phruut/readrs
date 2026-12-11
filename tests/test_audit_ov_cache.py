@@ -5,7 +5,9 @@ from OV_IR_DIR (CI converts them with scripts/convert_ir.py); construction never
 uses OV_IR_DIR here, so every IR file is resolved through cache/download.
 """
 import functools
+import hashlib
 import http.server
+import json
 import os
 import shutil
 import threading
@@ -25,12 +27,43 @@ HAS_IR = bool(IR_DIR) and all(
 )
 requires_ir = pytest.mark.skipif(not HAS_IR, reason="needs converted tiny IR in OV_IR_DIR")
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "document.png"
+MANIFEST = json.loads(
+    (Path(__file__).resolve().parents[1] / "models" / "models.json").read_text(
+        encoding="utf-8"
+    )
+)
 ASSETS = {
     "det.xml": "ppocrv6_tiny_det.xml",
     "det.bin": "ppocrv6_tiny_det.bin",
     "rec.xml": "ppocrv6_tiny_rec.xml",
     "rec.bin": "ppocrv6_tiny_rec.bin",
 }
+
+
+def _pinned_ir():
+    """True when the local IR is byte-identical to the pinned release assets.
+
+    `ov.save_model` XML serialization differs across platforms (line endings
+    and float formatting), so a Windows conversion does not match the Linux
+    hashes in models.json. The download path requires the pinned bytes; skip
+    the mirror test where the local conversion cannot represent them.
+    """
+    if not HAS_IR:
+        return False
+    for local, asset in ASSETS.items():
+        meta = MANIFEST["assets"].get(asset)
+        if meta is None:
+            return False
+        data = (Path(IR_DIR) / "tiny" / local).read_bytes()
+        if hashlib.sha256(data).hexdigest() != meta["sha256"]:
+            return False
+    return True
+
+
+requires_pinned_ir = pytest.mark.skipif(
+    not _pinned_ir(),
+    reason="locally converted IR does not match the pinned release hashes",
+)
 
 
 def _serve(directory):
@@ -58,7 +91,7 @@ def _ov_engine(**kw):
 
 
 @requires_ov
-@requires_ir
+@requires_pinned_ir
 def test_corrupt_ov_cache_refetched_and_loads(tmp_path, monkeypatch):
     """A plausible-size but corrupt cached XML/BIN is refetched and loads."""
     asset_root = _mirror(tmp_path)
