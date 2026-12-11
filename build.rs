@@ -48,6 +48,14 @@ fn main() {
     }
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os == "macos" && std::env::var("CARGO_FEATURE_ORT_BACKEND").is_ok() {
+        // ONNX Runtime's Apple build calls clang's availability builtin
+        // `__isPlatformVersionAtLeast`. With LTO, rustc does not link the
+        // compiler runtime by default, so the wheel imports with
+        // "symbol not found in flat namespace '___isPlatformVersionAtLeast'".
+        // Link clang's runtime into the final binary.
+        println!("cargo:rustc-link-arg=-fapple-link-rtlib");
+    }
     if target_os == "linux" && target_arch == "aarch64" && target_env == "gnu" {
         // ORT's ARM64 archives call GCC's outlined atomic helpers. These are
         // provided by libgcc.a, not libgcc_s.so. Rust normally links only the

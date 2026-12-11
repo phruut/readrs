@@ -302,6 +302,15 @@ because maturin ignores the `pyproject.toml` list in that case. The Python
 prebuilt ONNX Runtime needs on Linux. A Rust binary that links the rlib on
 glibc older than 2.38 and cannot upgrade should enable it explicitly.
 
+On Apple silicon, the crate's own release builds link clang's runtime
+(`-fapple-link-rtlib`) so ONNX Runtime's availability checks resolve under LTO.
+A downstream binary that links the rlib may need the same flag:
+
+```toml
+[target.'cfg(target_vendor = "apple")']
+rustflags = ["-Clink-arg=-fapple-link-rtlib"]
+```
+
 ## Tests and examples
 
 ```bash
