@@ -648,6 +648,22 @@ jobs:
         with:
           name: wheels-linux-x86_64
           path: dist
+      # Unauthenticated release URLs 404 while the repo is private, so fetch the
+      # pinned weights with the job token and serve the same bytes locally.
+      # READRS_RELEASE_BASE then exercises the production download path.
+      - name: Serve the pinned weights release locally
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(python -c "import json; print(json.load(open('models/models.json'))['tag'])")
+          mkdir -p mirror
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "mirror/$tag"
+          (cd mirror && nohup python -m http.server 8731 --bind 127.0.0.1 >/tmp/mirror.log 2>&1 &)
+          for _ in $(seq 1 20); do
+            if curl -fsS -I "http://127.0.0.1:8731/$tag/ppocrv6_tiny_det.onnx" >/dev/null; then break; fi
+            sleep 0.5
+          done
+          echo "READRS_RELEASE_BASE=http://127.0.0.1:8731" >> "$GITHUB_ENV"
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
@@ -666,17 +682,19 @@ jobs:
           "
       # The engine above pulls tiny only; small and medium asset names are
       # never fetched otherwise (audit T7). A HEAD proves each name resolves on
-      # the pinned weights release without downloading the 220 MB of bodies.
+      # the pinned weights release (mirrored locally) without downloading the
+      # 220 MB of bodies.
       - name: Check small and medium asset names resolve
         shell: bash
         run: |
           python - <<'PY'
           import json
+          import os
           import urllib.request
           from pathlib import Path
 
           tag = json.loads(Path("models/models.json").read_text(encoding="utf-8"))["tag"]
-          base = f"https://github.com/phruut/readrs/releases/download/{tag}"
+          base = f"{os.environ['READRS_RELEASE_BASE']}/{tag}"
           names = [
               f"ppocrv6_{size}_{kind}.{ext}"
               for size in ("small", "medium")
@@ -690,8 +708,9 @@ jobs:
           PY
 
   # Tag-only: proves the pinned model-weights release serves the exact IR asset
-  # names the OV backend downloads (mirrors download-check). No checkout, no
-  # local weights: constructing backend="ov" must pull all four IR files.
+  # names the OV backend downloads (mirrors download-check). The checkout
+  # supplies the manifest; no local weights are used, so constructing
+  # backend="ov" must pull all four IR files.
   ov-download-check:
     name: Check on-demand IR download (OV wheel)
     runs-on: ubuntu-latest
@@ -699,6 +718,23 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [version-check, linux-ov]
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      # Unauthenticated release URLs 404 while the repo is private, so fetch the
+      # pinned weights with the job token and serve the same bytes locally.
+      # READRS_RELEASE_BASE then exercises the production download path.
+      - name: Serve the pinned weights release locally
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(python -c "import json; print(json.load(open('models/models.json'))['tag'])")
+          mkdir -p mirror
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "mirror/$tag"
+          (cd mirror && nohup python -m http.server 8731 --bind 127.0.0.1 >/tmp/mirror.log 2>&1 &)
+          for _ in $(seq 1 20); do
+            if curl -fsS -I "http://127.0.0.1:8731/$tag/ppocrv6_tiny_det.onnx" >/dev/null; then break; fi
+            sleep 0.5
+          done
+          echo "READRS_RELEASE_BASE=http://127.0.0.1:8731" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: wheels-ov-linux-x86_64
