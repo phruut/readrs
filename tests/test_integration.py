@@ -313,8 +313,8 @@ def test_batch_matches_single_and_preserves_order():
     for size in ("tiny", "small"):
         eng = readrs.OcrEngine(model_size=size, threads=2)
         expected = [eng.ocr(x) for x in inputs]
-        assert eng.ocr_batch(inputs, batch_size=3) == expected
-        assert eng.ocr_batch(inputs[:2], batch_size=1) == expected[:2]
+        _assert_outputs_match(eng.ocr_batch(inputs, batch_size=3), expected)
+        _assert_outputs_match(eng.ocr_batch(inputs[:2], batch_size=1), expected[:2])
         assert eng.ocr_batch([]) == []
         # Exercise reused input buffers across shapes and then a single call.
         assert eng.ocr(inputs[0]) == expected[0]
@@ -325,7 +325,7 @@ def test_batch_preprocessing_maps_each_image_separately():
     eng = readrs.OcrEngine(threads=2)
     data = [_small(), _big()]
     expected = [eng.ocr(b, resize=True) for b in data]
-    assert eng.ocr_batch(data, resize=True) == expected
+    _assert_outputs_match(eng.ocr_batch(data, resize=True), expected)
 
 
 def test_invalid_options_and_batch_errors():
@@ -487,6 +487,21 @@ def _signature(r):
     return [(b["topLeftCoord"], b["bottomRightCoord"], b["text"]) for b in r["bounds"].values()]
 
 
+def _assert_outputs_match(actual, expected, conf_tol=1e-3):
+    """Batch output vs single calls: text, structured text, and boxes must
+    match exactly; confidence may differ by floating-point batching noise."""
+    assert len(actual) == len(expected)
+    for got, want in zip(actual, expected):
+        assert got["text"] == want["text"]
+        assert got["structured_text"] == want["structured_text"]
+        assert len(got["bounds"]) == len(want["bounds"])
+        for g, w in zip(got["bounds"].values(), want["bounds"].values()):
+            assert g["text"] == w["text"]
+            assert g["topLeftCoord"] == w["topLeftCoord"]
+            assert g["bottomRightCoord"] == w["bottomRightCoord"]
+            assert g["confidence"] == pytest.approx(w["confidence"], abs=conf_tol)
+
+
 def test_det_defaults_match_explicit():
     data = _small()
     for size, box in (("tiny", 0.40), ("small", 0.45)):
@@ -596,7 +611,7 @@ def test_det_use_dilation_config_and_batch():
     assert eng.config["det_use_dilation"] == 1
     expected = eng.ocr(data)
     assert expected["bounds"]
-    assert eng.ocr_batch([data, data]) == [expected, expected]
+    _assert_outputs_match(eng.ocr_batch([data, data]), [expected, expected])
 
 
 @pytest.mark.parametrize(

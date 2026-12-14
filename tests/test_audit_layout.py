@@ -15,6 +15,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS_DIR = os.path.abspath(os.path.join(HERE, "..", "models"))
 WIDTH, HEIGHT = 1200, 520
 
+# rec_batch batching is ORT-only: OV static buckets force singleton batches.
+BACKENDS = tuple(getattr(readrs, "__backends__", ("ort",)))
+requires_ort = pytest.mark.skipif(
+    "ort" not in BACKENDS, reason="this wheel has no ONNX Runtime backend"
+)
+
 
 def _draw_table():
     im = Image.new("RGB", (WIDTH, HEIGHT), "white")
@@ -92,3 +98,29 @@ def test_two_column_prose_stays_pane_major(engine):
     right_line = next((i for i, line in enumerate(lines) if "Right prose" in line), None)
     assert left_line is not None and right_line is not None
     assert left_line < right_line
+
+
+@requires_ort
+def test_rec_batch_batched_and_singleton_reads_match():
+    data = _fixture("table-1200x520.png")
+    single_eng = readrs.OcrEngine(
+        model_size="tiny", model_dir=MODELS_DIR, threads=2, rec_batch=1
+    )
+    batched_eng = readrs.OcrEngine(
+        model_size="tiny", model_dir=MODELS_DIR, threads=2, rec_batch=6
+    )
+    assert single_eng.config["rec_batch"] == 1
+    assert batched_eng.config["rec_batch"] == 6
+    single = single_eng.ocr(data)
+    batched = batched_eng.ocr(data)
+    # The table draws 10 cells, so rec_batch=6 runs the batched tensor path
+    # with more crops than one batch holds. Text and boxes must match the
+    # singleton run exactly. Confidence is not compared: batch grouping
+    # changes padded widths and shifts scores (observed up to ~0.04).
+    assert len(single["bounds"]) == 10
+    assert batched["text"] == single["text"]
+    assert len(batched["bounds"]) == len(single["bounds"])
+    for got, want in zip(batched["bounds"].values(), single["bounds"].values()):
+        assert got["text"] == want["text"]
+        assert got["topLeftCoord"] == want["topLeftCoord"]
+        assert got["bottomRightCoord"] == want["bottomRightCoord"]

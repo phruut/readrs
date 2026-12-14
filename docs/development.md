@@ -132,6 +132,9 @@ maturin develop --release              # then the Python integration tests:
 python -m pytest tests -q
 ```
 
+The `slow`-marked latency smoke test is excluded from CI. Run it manually with
+`python -m pytest tests -q -m slow`.
+
 For the OpenVINO feature set, set `OV_LIB_DIR`/`LIBCLANG_PATH` as above and run
 the same gates with `--no-default-features --features openvino-backend`, for
 example `cargo test --release --locked --no-default-features --features

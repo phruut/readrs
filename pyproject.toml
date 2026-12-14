@@ -54,3 +54,8 @@ include = [{ path = "*", from = "out-dir", to = "readrs/" }]
 # Bundled model bytes (if any, via `--features bundled-*`) live in the
 # extension. Cargo.toml keeps the weights out of sdists; duplicating them as
 # wheel data would inflate downloads.
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: latency smoke check, excluded from CI; run manually with pytest -m slow",
+]

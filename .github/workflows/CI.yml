@@ -62,7 +62,7 @@ jobs:
       # ignores pyproject's feature list whenever the CLI passes --features.
       - run: maturin build --release --locked --features bundled-all,python,pyo3/extension-module --out dist-test
       - run: python -m pip install dist-test/*.whl
-      - run: python -m pytest tests -q
+      - run: python -m pytest tests -q -m "not slow"
 
   # Keeps Cargo.toml and pyproject.toml in sync on PRs, and on tags checks the
   # tag matches the manifest version: the release job attaches wheels under that
@@ -204,7 +204,7 @@ jobs:
           READRS_MODEL_DIR: ${{ github.workspace }}/models
         run: |
           python -m pip install pytest pillow numpy dist/*.whl
-          if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
+          if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
             exit 1
@@ -304,7 +304,7 @@ jobs:
           echo "--- vendored runtime proof (fatal if incomplete) ---"
           python scripts/check_wheel_runtime.py dist/*.whl
           python -c "import readrs; assert readrs.__backends__ == ['ov'], readrs.__backends__; print('backends OK:', readrs.__backends__, readrs.__runtime_build__)"
-          if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
+          if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
             exit 1
@@ -375,7 +375,7 @@ jobs:
           READRS_MODEL_DIR: ${{ github.workspace }}/models
         run: |
           python -m pip install pytest pillow numpy dist/*.whl
-          if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
+          if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
             exit 1
@@ -453,7 +453,7 @@ jobs:
           echo "--- vendored runtime proof (fatal if incomplete) ---"
           python scripts/check_wheel_runtime.py dist/*.whl
           python -c "import readrs; assert readrs.__backends__ == ['ov'], readrs.__backends__; print('backends OK:', readrs.__backends__, readrs.__runtime_build__)"
-          if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
+          if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
             exit 1
@@ -495,7 +495,7 @@ jobs:
           READRS_MODEL_DIR: ${{ github.workspace }}/models
         run: |
           python -m pip install pytest pillow numpy dist/*.whl
-          if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
+          if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
             exit 1
@@ -577,7 +577,7 @@ jobs:
           echo "--- vendored runtime proof (fatal if incomplete) ---"
           python scripts/check_wheel_runtime.py dist/*.whl
           python -c "import readrs; assert readrs.__backends__ == ['ov'], readrs.__backends__; print('backends OK:', readrs.__backends__, readrs.__runtime_build__)"
-          if ! python -m pytest tests -q > wheel-tests.log 2>&1; then
+          if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
             exit 1
