@@ -790,7 +790,7 @@ jobs:
           python -m pip install pytest pillow numpy dist/*.whl
           python -c "
           import readrs
-          assert readrs.__version__ == '2.0.0', readrs.__version__
+          assert readrs.__version__ == '2.0.1', readrs.__version__
           data = open('tests/fixtures/document.png', 'rb').read()
           r = readrs.OcrEngine(model_size='tiny', threads=2).ocr(data)
           assert r['text'] and r['bounds'], r

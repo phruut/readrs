@@ -1,6 +1,6 @@
 [package]
 name = "readrs"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 # `ort-sys` requires 1.88, and `slice::as_chunks` in src/api.rs is stable
 # since 1.88.

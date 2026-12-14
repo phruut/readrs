@@ -32,8 +32,11 @@ OpenCV, PaddlePaddle, or Python inference dependency.
 
 ### Rust
 
-```bash
-cargo add readrs
+readrs is not on crates.io yet. Add it as a git dependency pinned to the
+current release tag:
+
+```toml
+readrs = { git = "https://github.com/phruut/readrs", tag = "v2.0.1" }
 ```
 
 ONNX Runtime is the default feature. Unless `model_dir` or `READRS_MODEL_DIR`
