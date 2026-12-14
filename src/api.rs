@@ -486,4 +486,22 @@ mod tests {
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
         assert_eq!(prepared.into_rgb(), [10, 20, 30]);
     }
+
+    #[test]
+    fn prepared_image_gray_png_round_trips() {
+        let prepared = PreparedImage::from_image(ImageRgb {
+            w: 2,
+            h: 1,
+            data: vec![10, 10, 10, 20, 20, 20],
+        });
+        let png = prepared.to_png().unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        let decoded = image::ImageReader::new(std::io::Cursor::new(png))
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 1));
+        assert_eq!(decoded.to_luma8().into_raw(), [10, 20]);
+    }
 }

@@ -84,11 +84,6 @@ impl PreparedImage {
     /// Encode the prepared pixels as PNG. Grayscale content is written as an
     /// 8-bit grayscale PNG, everything else as RGB.
     pub fn to_png(&self) -> Result<Vec<u8>, OcrError> {
-        let img = ImageRgb {
-            w: self.width,
-            h: self.height,
-            data: self.rgb.clone(),
-        };
-        encode_png(img).map_err(OcrError::engine)
+        encode_png(self.width, self.height, &self.rgb).map_err(OcrError::engine)
     }
 }

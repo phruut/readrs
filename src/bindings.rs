@@ -14,7 +14,6 @@ use crate::preprocess;
 use base64::Engine as _;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyTuple};
 use std::sync::Mutex;
 
@@ -219,7 +218,7 @@ impl OcrEngine {
             })
             .collect::<PyResult<_>>()?;
         let raw = py
-            .allow_threads(|| run_ocr_batch(&self.inner, &raws, opts, batch_size))
+            .allow_threads(|| run_ocr_batch(&self.inner, raws, opts, batch_size))
             .map_err(PyRuntimeError::new_err)?;
         raw.into_iter().map(|r| build_dict(py, r)).collect()
     }
@@ -246,7 +245,7 @@ impl OcrEngine {
             })
             .collect::<PyResult<_>>()?;
         let out = py
-            .allow_threads(|| run_rec(&self.inner, &raws))
+            .allow_threads(|| run_rec(&self.inner, raws))
             .map_err(PyRuntimeError::new_err)?;
         out.into_iter()
             .map(|read| {
@@ -272,7 +271,7 @@ impl OcrEngine {
         let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
         let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
         let boxes = py
-            .allow_threads(|| run_det(&self.inner, &raw))
+            .allow_threads(|| run_det(&self.inner, raw))
             .map_err(PyRuntimeError::new_err)?;
         boxes
             .into_iter()
@@ -350,7 +349,7 @@ impl OcrEngine {
         };
         let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
         let out = py
-            .allow_threads(|| run_ocr(&self.inner, &raw, opts))
+            .allow_threads(|| run_ocr(&self.inner, raw, opts))
             .map_err(PyRuntimeError::new_err)?;
         build_dict(py, out)
     }
@@ -380,15 +379,9 @@ impl OcrEngine {
             deskew,
             binarize,
         };
-        let backing = PyBytes::new(py, &bytes);
-        let raw = RawInput::Encoded(
-            backing
-                .extract::<PyBackedBytes>()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
-            auto_orient,
-        );
+        let raw = RawInput::Owned(bytes, auto_orient);
         let out = py
-            .allow_threads(|| run_ocr(&self.inner, &raw, opts))
+            .allow_threads(|| run_ocr(&self.inner, raw, opts))
             .map_err(PyRuntimeError::new_err)?;
         build_dict(py, out)
     }
@@ -427,12 +420,12 @@ impl OcrEngine {
         let out = py
             .allow_threads(|| {
                 let workers = lock_engine(&self.inner)?.workers();
-                workers.install(|| prepare_raw(&raw, opts, return_array))
+                workers.install(|| prepare_raw(raw, opts, return_array))
             })
             .map_err(PyRuntimeError::new_err)?;
         match out {
             Prepared::Bytes(bytes) => Ok(PyBytes::new(py, &bytes).into_any()),
-            Prepared::Pixels(img) => Ok(image_to_pyarray(py, &img)?.into_any()),
+            Prepared::Pixels(img) => Ok(image_to_pyarray(py, img)?.into_any()),
         }
     }
 }
@@ -478,7 +471,7 @@ pub(crate) fn py_ocr_batch<'py>(
         .collect::<PyResult<_>>()?;
     let engine = py.allow_threads(default_engine)?;
     let raw = py
-        .allow_threads(|| run_ocr_batch(engine, &raws, opts, batch_size))
+        .allow_threads(|| run_ocr_batch(engine, raws, opts, batch_size))
         .map_err(PyRuntimeError::new_err)?;
     raw.into_iter().map(|r| build_dict(py, r)).collect()
 }
@@ -507,7 +500,7 @@ pub(crate) fn py_ocr<'py>(
     let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
     let engine = py.allow_threads(default_engine)?;
     let out = py
-        .allow_threads(|| run_ocr(engine, &raw, opts))
+        .allow_threads(|| run_ocr(engine, raw, opts))
         .map_err(PyRuntimeError::new_err)?;
     build_dict(py, out)
 }
@@ -534,15 +527,9 @@ pub(crate) fn py_ocr_base64<'py>(
         binarize,
     };
     let engine = py.allow_threads(default_engine)?;
-    let backing = PyBytes::new(py, &bytes);
-    let raw = RawInput::Encoded(
-        backing
-            .extract::<PyBackedBytes>()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
-        auto_orient,
-    );
+    let raw = RawInput::Owned(bytes, auto_orient);
     let out = py
-        .allow_threads(|| run_ocr(engine, &raw, opts))
+        .allow_threads(|| run_ocr(engine, raw, opts))
         .map_err(PyRuntimeError::new_err)?;
     build_dict(py, out)
 }
@@ -576,10 +563,10 @@ pub(crate) fn py_prepare<'py>(
     };
     let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
     let out = py
-        .allow_threads(|| prepare_raw(&raw, opts, return_array))
+        .allow_threads(|| prepare_raw(raw, opts, return_array))
         .map_err(PyRuntimeError::new_err)?;
     match out {
         Prepared::Bytes(bytes) => Ok(PyBytes::new(py, &bytes).into_any()),
-        Prepared::Pixels(img) => Ok(image_to_pyarray(py, &img)?.into_any()),
+        Prepared::Pixels(img) => Ok(image_to_pyarray(py, img)?.into_any()),
     }
 }

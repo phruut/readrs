@@ -697,7 +697,7 @@ pub(crate) fn run_ocr_image(
 #[cfg(feature = "python")]
 pub(crate) fn run_ocr(
     engine: &Mutex<BackendEngine>,
-    raw: &RawInput,
+    raw: RawInput,
     opts: preprocess::PreOpts,
 ) -> Result<OcrOutput, String> {
     let dbg = debug_enabled();
@@ -801,7 +801,7 @@ pub(crate) fn run_ocr_batch_images(
 #[cfg(feature = "python")]
 pub(crate) fn run_ocr_batch(
     engine: &Mutex<BackendEngine>,
-    raws: &[RawInput],
+    raws: Vec<RawInput>,
     opts: preprocess::PreOpts,
     batch_size: usize,
 ) -> Result<Vec<OcrOutput>, String> {
@@ -811,10 +811,15 @@ pub(crate) fn run_ocr_batch(
     }
     let workers = lock_engine(engine)?.workers();
     let mut output = Vec::with_capacity(raws.len());
-    for chunk in raws.chunks(batch_size) {
+    let mut iter = raws.into_iter();
+    loop {
+        let chunk: Vec<RawInput> = iter.by_ref().take(batch_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
         let imgs: Result<Vec<ImageRgb>, String> = workers.install(|| {
             chunk
-                .par_iter()
+                .into_par_iter()
                 .enumerate()
                 .map(|(i, raw)| {
                     raw_to_image(raw).map_err(|e| format!("image {}: {e}", output.len() + i))
@@ -846,7 +851,7 @@ pub(crate) fn run_rec_images(
 #[cfg(feature = "python")]
 pub(crate) fn run_rec(
     engine: &Mutex<BackendEngine>,
-    raws: &[RawInput],
+    raws: Vec<RawInput>,
 ) -> Result<Vec<RecognizedText>, String> {
     use rayon::prelude::*;
     if raws.is_empty() {
@@ -854,7 +859,7 @@ pub(crate) fn run_rec(
     }
     let workers = lock_engine(engine)?.workers();
     let imgs: Result<Vec<ImageRgb>, String> = workers.install(|| {
-        raws.par_iter()
+        raws.into_par_iter()
             .enumerate()
             .map(|(i, raw)| raw_to_image(raw).map_err(|e| format!("crop {i}: {e}")))
             .collect()
@@ -874,7 +879,7 @@ pub(crate) fn run_det_image(
 #[cfg(feature = "python")]
 pub(crate) fn run_det(
     engine: &Mutex<BackendEngine>,
-    raw: &RawInput,
+    raw: RawInput,
 ) -> Result<Vec<[i32; 4]>, String> {
     let img = raw_to_image(raw)?;
     run_det_image(engine, &img)

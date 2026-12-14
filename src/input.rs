@@ -138,10 +138,13 @@ pub(crate) type EncodedBytes = PyBackedBytes;
 
 /// One OCR input, already separated (under the GIL) into encoded bytes or raw
 /// pixels. Bytes still decode in parallel without the GIL; pixels skip decode.
-/// The bool is `auto_orient` and only affects encoded bytes.
+/// `Owned` holds bytes produced inside Rust (base64), so no Python bytes
+/// round trip is needed. The bool is `auto_orient` and only affects encoded
+/// bytes.
 #[cfg(feature = "python")]
 pub(crate) enum RawInput {
     Encoded(EncodedBytes, bool),
+    Owned(Vec<u8>, bool),
     Pixels(ImageRgb),
 }
 
@@ -265,14 +268,11 @@ fn image_from_numpy(obj: &Bound<'_, PyAny>, colorspace: ColorSpace) -> Result<Im
 
 /// Own the pixels behind a RawInput (decoding bytes when needed).
 #[cfg(feature = "python")]
-pub(crate) fn raw_to_image(raw: &RawInput) -> Result<ImageRgb, String> {
+pub(crate) fn raw_to_image(raw: RawInput) -> Result<ImageRgb, String> {
     match raw {
-        RawInput::Encoded(bytes, auto_orient) => decode_rgb(bytes, *auto_orient),
-        RawInput::Pixels(img) => Ok(ImageRgb {
-            w: img.w,
-            h: img.h,
-            data: img.data.clone(),
-        }),
+        RawInput::Encoded(bytes, auto_orient) => decode_rgb(&bytes, auto_orient),
+        RawInput::Owned(bytes, auto_orient) => decode_rgb(&bytes, auto_orient),
+        RawInput::Pixels(img) => Ok(img),
     }
 }
 
@@ -280,44 +280,43 @@ pub(crate) fn raw_to_image(raw: &RawInput) -> Result<ImageRgb, String> {
 #[cfg(feature = "python")]
 pub(crate) fn image_to_pyarray<'py>(
     py: Python<'py>,
-    img: &ImageRgb,
+    img: ImageRgb,
 ) -> PyResult<Bound<'py, PyArray<u8, numpy::ndarray::Ix3>>> {
     if !numpy_available(py) {
         return Err(PyRuntimeError::new_err(
             "return_array=True requires numpy; install numpy or pass return_array=False",
         ));
     }
-    let arr = PyArray::<u8, numpy::ndarray::Ix3>::zeros(py, (img.h, img.w, 3), false);
-    arr.readwrite()
-        .as_slice_mut()
-        .expect("fresh C-order array is contiguous")
-        .copy_from_slice(&img.data);
-    Ok(arr)
+    let arr = numpy::ndarray::Array3::from_shape_vec((img.h, img.w, 3), img.data)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(PyArray::from_owned_array(py, arr))
 }
 
 /// Encode an RGB image to PNG bytes. If the image is grayscale (all channels
 /// equal, e.g. after denoise/deskew/binarize) it is written as a smaller 8-bit
 /// grayscale PNG; otherwise as RGB.
-pub(crate) fn encode_png(img: ImageRgb) -> Result<Vec<u8>, String> {
-    let n = img.w * img.h;
-    let is_gray = (0..n).all(|i| {
-        img.data[i * 3] == img.data[i * 3 + 1] && img.data[i * 3 + 1] == img.data[i * 3 + 2]
-    });
+pub(crate) fn encode_png(w: usize, h: usize, data: &[u8]) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder as _;
+    let n = w * h;
+    if data.len() != n * 3 {
+        return Err("pixel data length does not match image dimensions".to_string());
+    }
+    let is_gray =
+        (0..n).all(|i| data[i * 3] == data[i * 3 + 1] && data[i * 3 + 1] == data[i * 3 + 2]);
     let mut out = Vec::new();
     let mut cursor = std::io::Cursor::new(&mut out);
-    if is_gray {
-        let gray: Vec<u8> = (0..n).map(|i| img.data[i * 3]).collect();
-        let buf = image::GrayImage::from_raw(img.w as u32, img.h as u32, gray)
-            .ok_or("failed to build grayscale image")?;
-        image::DynamicImage::ImageLuma8(buf)
-            .write_to(&mut cursor, image::ImageFormat::Png)
-            .map_err(|e| e.to_string())?;
-    } else {
-        let buf = image::RgbImage::from_raw(img.w as u32, img.h as u32, img.data)
-            .ok_or("failed to build RGB image")?;
-        image::DynamicImage::ImageRgb8(buf)
-            .write_to(&mut cursor, image::ImageFormat::Png)
-            .map_err(|e| e.to_string())?;
+    {
+        let encoder = image::codecs::png::PngEncoder::new(&mut cursor);
+        if is_gray {
+            let gray: Vec<u8> = (0..n).map(|i| data[i * 3]).collect();
+            encoder
+                .write_image(&gray, w as u32, h as u32, image::ExtendedColorType::L8)
+                .map_err(|e| e.to_string())?;
+        } else {
+            encoder
+                .write_image(data, w as u32, h as u32, image::ExtendedColorType::Rgb8)
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(out)
 }
@@ -335,17 +334,28 @@ pub(crate) enum Prepared {
 /// (no resampling).
 #[cfg(feature = "python")]
 pub(crate) fn prepare_raw(
-    raw: &RawInput,
+    raw: RawInput,
     opts: preprocess::PreOpts,
     return_array: bool,
 ) -> Result<Prepared, String> {
     if !opts.any() {
         return match raw {
             RawInput::Encoded(bytes, auto_orient) if !return_array => {
-                if !*auto_orient || encoded_orientation_is_identity(bytes)? {
+                if !auto_orient || encoded_orientation_is_identity(&bytes)? {
                     Ok(Prepared::Bytes(bytes.to_vec()))
                 } else {
-                    raw_to_image(raw).and_then(encode_png).map(Prepared::Bytes)
+                    raw_to_image(RawInput::Encoded(bytes, auto_orient))
+                        .and_then(|img| encode_png(img.w, img.h, &img.data))
+                        .map(Prepared::Bytes)
+                }
+            }
+            RawInput::Owned(bytes, auto_orient) if !return_array => {
+                if !auto_orient || encoded_orientation_is_identity(&bytes)? {
+                    Ok(Prepared::Bytes(bytes))
+                } else {
+                    raw_to_image(RawInput::Owned(bytes, auto_orient))
+                        .and_then(|img| encode_png(img.w, img.h, &img.data))
+                        .map(Prepared::Bytes)
                 }
             }
             raw => raw_to_image(raw).map(Prepared::Pixels),
@@ -356,7 +366,7 @@ pub(crate) fn prepare_raw(
     if return_array {
         Ok(Prepared::Pixels(processed))
     } else {
-        encode_png(processed).map(Prepared::Bytes)
+        encode_png(processed.w, processed.h, &processed.data).map(Prepared::Bytes)
     }
 }
 
