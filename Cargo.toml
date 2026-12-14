@@ -105,6 +105,10 @@ openvino = { version = "=0.11.1", optional = true }
 # arguments.
 openvino-sys = { version = "=0.11.1", optional = true }
 
+[dev-dependencies]
+# The ignored rust_api test decodes its PNG fixture to build ImageViews.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [profile.release]
 opt-level = 3
 lto = true

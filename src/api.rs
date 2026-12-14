@@ -230,17 +230,19 @@ impl Engine {
         if options.batch_size == 0 {
             return Err(OcrError::invalid_argument("batch_size must be positive"));
         }
-        let images = images
-            .iter()
-            .map(image_to_rgb)
-            .collect::<Result<Vec<_>, _>>()?;
-        run_ocr_batch_images(
-            &self.inner,
-            images,
-            options.preprocess.to_pre_opts(),
-            options.batch_size,
-        )
-        .map_err(OcrError::engine)
+        let opts = options.preprocess.to_pre_opts();
+        let mut output = Vec::with_capacity(images.len());
+        for chunk in images.chunks(options.batch_size) {
+            let window = chunk
+                .iter()
+                .map(image_to_rgb)
+                .collect::<Result<Vec<_>, _>>()?;
+            output.extend(
+                run_ocr_batch_images(&self.inner, window, opts, options.batch_size)
+                    .map_err(OcrError::engine)?,
+            );
+        }
+        Ok(output)
     }
 
     /// Find text boxes without recognizing them. Bounds are in source-image
