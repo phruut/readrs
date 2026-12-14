@@ -13,7 +13,8 @@ OpenCV, PaddlePaddle, or Python inference dependency.
   `ocr_base64`.
 - PP-OCRv6 detection and recognition at `tiny`, `small`, `medium`, and mixed
   sizes per engine.
-- Borrowed RGB, RGBA, BGRA, or gray pixel views in Rust, read without a copy.
+- RGB, RGBA, BGRA, or gray pixel views in Rust, accepted as borrowed views
+  and converted to the engine's RGB buffer internally.
 - Python input as bytes, base64, or C-contiguous `uint8` arrays; arrays avoid
   the codec round trip. `prepare(..., return_array=True)` returns an array.
 - `text` in reading order, `structured_text` keeping columns and indentation,

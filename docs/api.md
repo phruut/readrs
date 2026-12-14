@@ -137,9 +137,11 @@ Unless marked otherwise, a variable applies to both wheels; entries marked
 "ORT builds" are read by the ONNX Runtime backend only, "OV builds" by the
 OpenVINO backend only. Boolean flags accept `1`/`0` or `true`/`false`,
 case-insensitive; any other value is ignored with a warning and the flag's
-default applies. For parsed numeric variables, an invalid, zero or negative
-value warns and uses the default, and a value above a cap warns and is clamped;
-the matching constructor argument raises `ValueError` instead.
+default applies. For parsed numeric variables, an unparseable value warns
+and uses the default, and zero for a `usize` variable warns and uses the
+default. `OCR_THREADS` and `OCR_REC_BATCH` warn and clamp above their caps
+(1024 and 256). Any other out-of-range numeric value raises `ValueError`
+at engine construction.
 `RAYON_NUM_THREADS` is consumed by Rayon itself and is not parsed or warned on
 by readrs.
 
@@ -152,7 +154,7 @@ by readrs.
 | `REC_BUDGET` | recognition scheduling budget (ORT builds) |
 | `RAYON_NUM_THREADS` | engine-local image/geometry pool |
 | `OCR_REC_MIN_WIDTH` | padding floor (`rec_min_width`) |
-| `OCR_DET_MIN_SIDE` | minimum detector short side (`det_min_side`); invalid, zero and negative env values warn and use the default |
+| `OCR_DET_MIN_SIDE` | minimum detector short side (`det_min_side`); `0` disables upscaling; negative or unparseable values warn and use the default |
 | `OCR_DET_THRESH` | probability-map threshold (`det_thresh`) |
 | `OCR_DET_BOX_THRESH` | box score threshold (`det_box_thresh`) |
 | `OCR_DET_UNCLIP_RATIO` | unclip ratio (`det_unclip_ratio`) |

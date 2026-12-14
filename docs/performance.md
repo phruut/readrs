@@ -1,6 +1,6 @@
 # Performance
 
-readrs uses ONNX Runtime 1.28.0 in the default wheel; the OpenVINO wheel is
+readrs uses ONNX Runtime 1.31.0 in the default wheel; the OpenVINO wheel is
 optional. The sections below are historical measurement logs, kept with their
 original dates, version numbers and caveats. They describe local runs, not a
 speed guarantee for your CPU. The harnesses are in `../benchmarks/` and raw
@@ -345,7 +345,7 @@ measurements of this production upgrade. v1.0.3 contained the investigation
 only and did not change inference performance.
 
 `readrs.__runtime_build__` now reports the native runtime's own build
-information. An integration test verifies 1.28.0 is actually linked. CI now
+information. An integration test verifies 1.31.0 is actually linked. CI now
 installs and tests each Linux x86-64/ARM64, Windows, and macOS ARM64 wheel before
 upload, and all platforms must pass before publication.
 Linux ARM64 explicitly links GCC's outlined atomic helpers required by the
