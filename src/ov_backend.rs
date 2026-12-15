@@ -30,7 +30,12 @@
 //! vs ~35% static on tiny crops), so every crop runs at its bucket width
 //! with zero padding on the right (trailing blanks under CTC).
 //! Batches are always singletons (`rec_batch` is clamped to 1): batching
-//! would need a compile per (batch, width) combination.
+//! would need a compile per (batch, width) combination. Recognition
+//! infer requests are created lazily per (worker, bucket) on first use
+//! (see `recognize_texts`), not at construction: `openvino-rs` zero-fills
+//! every request tensor at creation, so eager creation would resident
+//! ~41-101 MiB/worker of tensors for buckets an engine may never run.
+//! The detector request stays eager (one request, dynamic tensors).
 //! The CPU plugin may select bfloat16 compute by default on supporting
 //! hardware; that precision default (not bucket padding) is the main
 //! reason OV text/confidences can drift from the ORT FP32 path.
@@ -230,11 +235,44 @@ fn new_core(threads: usize, streams: usize, cache_dir: Option<&str>) -> Result<C
 }
 
 struct OvRecWorker {
-    /// One infer request per active bucket; index is the global bucket
-    /// index minus the engine's `first_active`. Each request's own input
-    /// tensor is filled in place per crop (see `rec_single_run`), so there
-    /// is no staging buffer to keep in sync.
-    requests: Vec<InferRequest>,
+    /// One slot per active bucket; index is the global bucket index minus
+    /// the engine's `first_active`. Slots start empty and are filled
+    /// lazily on first use (see `recognize_texts`); each filled request's
+    /// own input tensor is filled in place per crop (see
+    /// `rec_single_run`), so there is no staging buffer to keep in sync.
+    requests: Vec<Option<InferRequest>>,
+}
+
+/// Active-bucket offsets (global bucket index minus `first_active`) for
+/// the widths in one recognition call, sorted and deduplicated. Widths
+/// come from `rec_width`, which clamps to at least the engine floor, so
+/// every offset is inside the active slice.
+fn needed_bucket_offsets(rec_widths: &[usize], first_active: usize) -> Vec<usize> {
+    let active = REC_BUCKETS.len() - first_active;
+    let mut seen = vec![false; active];
+    for &w in rec_widths {
+        seen[rec_bucket_idx(w) - first_active] = true;
+    }
+    (0..active).filter(|&i| seen[i]).collect()
+}
+
+/// Fill any empty `(worker, bucket)` slots for the buckets in `needed`
+/// on every worker, sequentially, via `create(bucket_offset)`. A creation
+/// failure returns immediately and leaves that slot empty (slots filled
+/// earlier stay valid), so a later call retries the missing ones.
+fn ensure_rec_requests<T>(
+    slots: &mut [&mut Vec<Option<T>>],
+    needed: &[usize],
+    mut create: impl FnMut(usize) -> Result<T, String>,
+) -> Result<(), String> {
+    for worker_slots in slots.iter_mut() {
+        for &bi in needed {
+            if worker_slots[bi].is_none() {
+                worker_slots[bi] = Some(create(bi)?);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// OpenVINO twin of `ocr::Engine`: same pipeline stages, thresholds, and
@@ -332,9 +370,10 @@ impl OvEngine {
         let det_request = det_compiled
             .create_infer_request()
             .map_err(|e| ov_err("det request", e))?;
-        // Recognizer: one static compile per active bucket, then a request
-        // per (worker, bucket) so dynamic job claiming never blocks on
-        // shape. One stream per worker by default; the pool (not
+        // Recognizer: one static compile per active bucket, with a lazily
+        // filled request slot per (worker, bucket) warmed up before each
+        // dispatch (see `recognize_texts`) so dynamic job claiming never
+        // blocks on shape. One stream per worker by default; the pool (not
         // per-request threading) is the parallelism mechanism, mirroring
         // the ORT backend's design. AUTO would give every bucket compile
         // its own full stream set and oversubscribe badly, so the count is
@@ -372,14 +411,11 @@ impl OvEngine {
         }
         let mut rec = Vec::with_capacity(pool);
         for _ in 0..pool {
-            let mut requests = Vec::with_capacity(active_buckets.len());
-            for compiled in rec_compiled.iter_mut() {
-                requests.push(
-                    compiled
-                        .create_infer_request()
-                        .map_err(|e| ov_err("rec request", e))?,
-                );
-            }
+            // No infer requests yet: slots are filled lazily on first use
+            // (see `recognize_texts`), so construction resident-allocates
+            // only the compiled bucket models, not per-bucket tensors
+            // for widths this engine may never run.
+            let requests = (0..active_buckets.len()).map(|_| None).collect();
             rec.push(OvRecWorker { requests });
         }
         // CHARS = ["blank"] + dict + [" "]
@@ -597,8 +633,28 @@ impl OvEngine {
         let batches = plan_rec_batches(&order, &rec_widths, usize::MAX, 1);
         let mut jobs: Vec<usize> = (0..batches.len()).collect();
         jobs.sort_by_key(|&i| std::cmp::Reverse(rec_widths[batches[i][0]]));
-        let chars = &self.chars;
+        // Pre-dispatch warm-up: sequentially create any missing requests
+        // for the buckets this call uses, on every worker (jobs are
+        // claimed dynamically, so any worker may take any bucket).
+        // Creation needs `&mut CompiledModel`, which workers do not
+        // hold, so it happens here on the calling thread instead of
+        // inside the parallel run; a failure surfaces now, before any
+        // job runs, with the same `rec request` context construction
+        // used to raise at engine build time. Cost is a few ms per new
+        // (worker, bucket) request, once per engine.
         let first_active = self.first_active;
+        let needed = needed_bucket_offsets(&rec_widths, first_active);
+        {
+            let compiled = &mut self._rec_compiled;
+            let mut slots: Vec<&mut Vec<Option<InferRequest>>> =
+                self.rec.iter_mut().map(|w| &mut w.requests).collect();
+            ensure_rec_requests(&mut slots, &needed, |bi| {
+                compiled[bi]
+                    .create_infer_request()
+                    .map_err(|e| ov_err("rec request", e))
+            })?;
+        }
+        let chars = &self.chars;
         let texts = run_rec_jobs(crops.len(), &mut self.rec, &batches, &jobs, |worker, bi| {
             debug_assert_eq!(batches[bi].len(), 1);
             let idx = batches[bi][0];
@@ -640,7 +696,13 @@ fn rec_single_run(
     // allocation, staging copy, or set_input step. `resize_to_tensor`
     // rewrites every row and zeroes the padding tail on each call, so a
     // reused request never leaks a previous crop's pixels or padding.
-    let req = &mut worker.requests[bi];
+    // The dispatch warm-up fills every slot this call can reach before
+    // any job runs, so a missing slot is an internal bug: report it with
+    // its bucket instead of creating one here (workers hold no compiled
+    // models to create from).
+    let req = worker.requests[bi]
+        .as_mut()
+        .ok_or_else(|| format!("openvino rec request: bucket {bucket} (slot {bi}) not created"))?;
     let mut tensor = req
         .get_input_tensor()
         .map_err(|e| ov_err("rec input tensor", e))?;
@@ -815,5 +877,125 @@ mod tests {
         let mut fresh640 = vec![123.0f32; 3 * REC_H * 640];
         resize_to_tensor(&narrow, 40, REC_H, 640, &mut fresh640, norm, false);
         assert_eq!(reused640, fresh640, "bucket switch leaked stale pixels");
+    }
+
+    #[test]
+    fn needed_offsets_are_active_relative_sorted_and_deduplicated() {
+        // Tiny floor (first_active 0): widths ceiling into global buckets.
+        assert_eq!(needed_bucket_offsets(&[], 0), Vec::<usize>::new());
+        assert_eq!(
+            needed_bucket_offsets(&[64, 65, 100, 320, 330], 0),
+            vec![0, 1, 2, 4, 5]
+        );
+        // Input order and duplicates do not matter; offsets stay sorted.
+        assert_eq!(
+            needed_bucket_offsets(&[3200, 64, 320, 64, 320], 0),
+            vec![0, 4, 10]
+        );
+        // Small floor (first_active 1, bucket 64 unreachable): the same
+        // widths map to active-relative offsets, never slot 0 for 64-wide
+        // work (rec_width floors crops at 96 before this runs).
+        assert_eq!(
+            needed_bucket_offsets(&[96, 100, 128, 3200], 1),
+            vec![0, 1, 9]
+        );
+        // Medium floor (first_active 4): 320/1280/3200 -> slots 0/3/6.
+        assert_eq!(
+            needed_bucket_offsets(&[320, 1280, 3200, 320], 4),
+            vec![0, 3, 6]
+        );
+    }
+
+    #[test]
+    fn lazy_rec_slots_start_empty_and_grow_on_demand() {
+        // `ensure_rec_requests` is generic over the request type, so a
+        // fake `usize` token exercises the exact slot logic production
+        // runs with `InferRequest` (which needs a real compiled model).
+        use std::cell::Cell;
+
+        let mut w0: Vec<Option<usize>> = vec![None; 4];
+        let mut w1: Vec<Option<usize>> = vec![None; 4];
+        // Engine construction creates no recognition requests.
+        assert!(w0.iter().all(Option::is_none));
+        assert!(w1.iter().all(Option::is_none));
+
+        let created = Cell::new(0usize);
+
+        // Labels-like call: only the used buckets, on both workers.
+        {
+            let mut slots: Vec<&mut Vec<Option<usize>>> = vec![&mut w0, &mut w1];
+            ensure_rec_requests(&mut slots, &[0, 1], |bi| {
+                created.set(created.get() + 1);
+                Ok(bi)
+            })
+            .unwrap();
+        }
+        assert_eq!(w0, vec![Some(0), Some(1), None, None]);
+        assert_eq!(w1, vec![Some(0), Some(1), None, None]);
+        assert_eq!(created.get(), 4);
+
+        // Repeat call reuses slots: nothing new is created.
+        {
+            let mut slots: Vec<&mut Vec<Option<usize>>> = vec![&mut w0, &mut w1];
+            ensure_rec_requests(&mut slots, &[0, 1], |bi| {
+                created.set(created.get() + 1);
+                Ok(bi)
+            })
+            .unwrap();
+        }
+        assert_eq!(created.get(), 4);
+
+        // Later wider call grows only the new bucket, on both workers;
+        // the never-used bucket 2 slot stays empty.
+        {
+            let mut slots: Vec<&mut Vec<Option<usize>>> = vec![&mut w0, &mut w1];
+            ensure_rec_requests(&mut slots, &[1, 3], |bi| {
+                created.set(created.get() + 1);
+                Ok(bi)
+            })
+            .unwrap();
+        }
+        assert_eq!(w0, vec![Some(0), Some(1), None, Some(3)]);
+        assert_eq!(w1, vec![Some(0), Some(1), None, Some(3)]);
+        assert_eq!(created.get(), 6);
+    }
+
+    #[test]
+    fn lazy_slot_creation_failure_leaves_slot_empty_for_retry() {
+        use std::cell::Cell;
+
+        let mut w0: Vec<Option<usize>> = vec![None; 3];
+        let mut w1: Vec<Option<usize>> = vec![None; 3];
+        let fail_bucket_one = Cell::new(true);
+        {
+            let mut slots: Vec<&mut Vec<Option<usize>>> = vec![&mut w0, &mut w1];
+            let err = ensure_rec_requests(&mut slots, &[0, 1, 2], |bi| {
+                if bi == 1 && fail_bucket_one.get() {
+                    Err("openvino rec request: boom".to_string())
+                } else {
+                    Ok(bi)
+                }
+            })
+            .unwrap_err();
+            assert!(err.contains("rec request"), "error keeps context: {err}");
+        }
+        // Worker 0 filled bucket 0 before the failure; the failed slot
+        // stays empty, later buckets/workers were not attempted.
+        assert_eq!(w0, vec![Some(0), None, None]);
+        assert_eq!(w1, vec![None, None, None]);
+
+        // Retry creates only the missing slots and reuses bucket 0.
+        let created = Cell::new(0usize);
+        {
+            let mut slots: Vec<&mut Vec<Option<usize>>> = vec![&mut w0, &mut w1];
+            ensure_rec_requests(&mut slots, &[0, 1, 2], |bi| {
+                created.set(created.get() + 1);
+                Ok(bi)
+            })
+            .unwrap();
+        }
+        assert_eq!(w0, vec![Some(0), Some(1), Some(2)]);
+        assert_eq!(w1, vec![Some(0), Some(1), Some(2)]);
+        assert_eq!(created.get(), 5);
     }
 }

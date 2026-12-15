@@ -203,9 +203,15 @@ the engine's pool past `threads`).
   no sparse wide-line pool. Buckets at or above `rec_min_width` compile
   (defaults: tiny 11, small 10, medium 7); recognition streams come from
   `OV_NUM_STREAMS` (default `min(pool, 4)`), while the detector always uses
-  one stream. The CPU plugin may select bfloat16 compute by default on
-  supporting hardware, which is the main reason OV confidences drift from
-  ORT FP32. Set `OV_CACHE_DIR` to reuse compiled blobs across starts.
+  one stream. Recognition infer requests are created lazily per
+  (worker, bucket) on first use, not at construction, so an idle or
+  labels-only engine does not resident-allocate request tensors for
+  buckets it never runs; the first OCR needing a bucket pays a one-time
+  creation of at most a few ms, and a creation failure there raises the
+  `openvino rec request` error. The CPU plugin may select bfloat16 compute
+  by default on supporting hardware, which is the main reason OV
+  confidences drift from ORT FP32. Set `OV_CACHE_DIR` to reuse compiled
+  blobs across starts.
 
 Calls release the GIL. Inference on a shared engine is serialized; decode and
 layout can overlap. Independent engines have independent CPU budgets, so set

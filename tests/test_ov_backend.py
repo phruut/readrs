@@ -68,6 +68,7 @@ def test_ov_request_on_ort_only_build_errors():
 
 
 LABELS = os.path.join(HERE, "fixtures", "labels.png")
+LONG_LINE = os.path.join(HERE, "fixtures", "long-line.png")
 HAS_MEDIUM_IR = _has_ir("medium")
 
 
@@ -196,6 +197,43 @@ def test_ov_deterministic():
     e = _ov_engine(model_size="tiny")
     first = e.ocr(data)["text"]
     assert e.ocr(data)["text"] == first
+
+
+@requires_ov_tiny
+def test_ov_lazy_requests_grow_mid_sequence():
+    # One engine: narrow label buckets first, then wider buckets are
+    # created mid-sequence (document), then the widest (long-line 3200
+    # bucket). Outputs must match a fresh engine and stay deterministic,
+    # proving no stale state leaks across lazy slot creation.
+    with open(LABELS, "rb") as f:
+        labels = f.read()
+    with open(LONG_LINE, "rb") as f:
+        longline = f.read()
+    eng = _ov_engine(model_size="tiny")
+    first = eng.ocr(labels)
+    assert len(first["bounds"]) == 32
+    assert eng.ocr(labels)["text"] == first["text"]
+    ll = eng.ocr(longline)
+    assert ll["bounds"], "long-line produced no text"
+    assert eng.ocr(longline)["text"] == ll["text"]
+    doc = eng.ocr(_small())
+    assert doc["text"] == _ov_engine(model_size="tiny").ocr(_small())["text"]
+    assert eng.ocr(_small())["text"] == doc["text"]
+
+
+@requires_ov_tiny
+def test_ov_lazy_requests_with_pool_of_three(monkeypatch):
+    # Warm-up fills slots for every worker: a pool wider than the
+    # default must not deadlock, double-create, or change output.
+    monkeypatch.setenv("REC_POOL", "3")
+    with open(LABELS, "rb") as f:
+        labels = f.read()
+    eng = _ov_engine(model_size="tiny", threads=6)
+    assert eng.config["rec_workers"] == 3
+    first = eng.ocr(labels)
+    assert len(first["bounds"]) == 32
+    assert eng.ocr(labels)["text"] == first["text"]
+    monkeypatch.delenv("REC_POOL", raising=False)
 
 
 @requires_ov_tiny

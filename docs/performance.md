@@ -394,7 +394,13 @@ batches are singletons, it compiles one static model per active width bucket
 (only buckets at or above `rec_min_width`: tiny 11, small 10, medium 7 at
 defaults), and recognition streams default to `min(pool, 4)` via
 `OV_NUM_STREAMS` while the detector always uses one stream, instead of ORT's
-spinning session setup. The CPU plugin may select bfloat16 by default; see
+spinning session setup. Recognition infer requests are allocated lazily
+per (worker, bucket) on first use rather than at construction, so init
+resident memory excludes request tensors for buckets never run (measured
+2026.4.1 local savings at pool 2: about 86/212/204 MB on tiny/small/medium
+at init); a workload that eventually touches every bucket pays the eager
+total, with per-request creation of at most a few ms on first use. The CPU
+plugin may select bfloat16 by default; see
 [install.md](install.md) for the measured bucket tradeoff and the optional
 `OV_CACHE_DIR` compile cache. See
 [api.md](api.md#parallelism).
