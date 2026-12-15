@@ -6,6 +6,7 @@ use crate::input::encode_png;
 use crate::ocr::ImageRgb;
 
 /// OCR output for one image.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrOutput {
     /// Text assembled in reconstructed reading order.
@@ -17,6 +18,7 @@ pub struct OcrOutput {
 }
 
 /// One detected line.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrLine {
     /// Stable index in detector order for this call. Not a reading-order rank.
@@ -28,6 +30,7 @@ pub struct OcrLine {
 }
 
 /// One recognized crop from [`Engine::recognize`](crate::Engine::recognize).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecognizedText {
     pub text: String,
@@ -36,6 +39,7 @@ pub struct RecognizedText {
 
 /// Result of [`Engine::prepare`](crate::Engine::prepare): an RGB image plus a
 /// PNG encoder for saving or displaying it.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedImage {
     width: usize,

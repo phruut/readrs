@@ -303,20 +303,36 @@ pub(crate) fn encode_png(w: usize, h: usize, data: &[u8]) -> Result<Vec<u8>, Str
     }
     let is_gray =
         (0..n).all(|i| data[i * 3] == data[i * 3 + 1] && data[i * 3 + 1] == data[i * 3 + 2]);
+    if is_gray {
+        let gray: Vec<u8> = (0..n).map(|i| data[i * 3]).collect();
+        return encode_png_gray(w, h, &gray);
+    }
     let mut out = Vec::new();
     let mut cursor = std::io::Cursor::new(&mut out);
     {
         let encoder = image::codecs::png::PngEncoder::new(&mut cursor);
-        if is_gray {
-            let gray: Vec<u8> = (0..n).map(|i| data[i * 3]).collect();
-            encoder
-                .write_image(&gray, w as u32, h as u32, image::ExtendedColorType::L8)
-                .map_err(|e| e.to_string())?;
-        } else {
-            encoder
-                .write_image(data, w as u32, h as u32, image::ExtendedColorType::Rgb8)
-                .map_err(|e| e.to_string())?;
-        }
+        encoder
+            .write_image(data, w as u32, h as u32, image::ExtendedColorType::Rgb8)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+/// Encode single-channel pixels as an 8-bit grayscale PNG directly, without
+/// expanding to RGB first. Bytes are identical to [`encode_png`] on the
+/// expanded gray image.
+pub(crate) fn encode_png_gray(w: usize, h: usize, data: &[u8]) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder as _;
+    if data.len() != w * h {
+        return Err("pixel data length does not match image dimensions".to_string());
+    }
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    {
+        let encoder = image::codecs::png::PngEncoder::new(&mut cursor);
+        encoder
+            .write_image(data, w as u32, h as u32, image::ExtendedColorType::L8)
+            .map_err(|e| e.to_string())?;
     }
     Ok(out)
 }
@@ -326,6 +342,9 @@ pub(crate) fn encode_png(w: usize, h: usize, data: &[u8]) -> Result<Vec<u8>, Str
 #[cfg(feature = "python")]
 pub(crate) enum Prepared {
     Bytes(Vec<u8>),
+    /// Original Python bytes, carried through the no-op pass-through so the
+    /// binding can return the caller's object without copying it.
+    PythonBytes(PyBackedBytes),
     Pixels(ImageRgb),
 }
 
@@ -335,14 +354,14 @@ pub(crate) enum Prepared {
 #[cfg(feature = "python")]
 pub(crate) fn prepare_raw(
     raw: RawInput,
-    opts: preprocess::PreOpts,
+    opts: preprocess::PreprocessOptions,
     return_array: bool,
 ) -> Result<Prepared, String> {
     if !opts.any() {
         return match raw {
             RawInput::Encoded(bytes, auto_orient) if !return_array => {
                 if !auto_orient || encoded_orientation_is_identity(&bytes)? {
-                    Ok(Prepared::Bytes(bytes.to_vec()))
+                    Ok(Prepared::PythonBytes(bytes))
                 } else {
                     raw_to_image(RawInput::Encoded(bytes, auto_orient))
                         .and_then(|img| encode_png(img.w, img.h, &img.data))
@@ -362,17 +381,43 @@ pub(crate) fn prepare_raw(
         };
     }
     let img = raw_to_image(raw)?;
-    let (processed, _transform) = preprocess::preprocess(img, &opts);
     if return_array {
+        let (processed, _transform) = preprocess::preprocess(img, &opts);
         Ok(Prepared::Pixels(processed))
     } else {
-        encode_png(processed.w, processed.h, &processed.data).map(Prepared::Bytes)
+        // Gray-only steps stay single-channel: encode L8 directly instead of
+        // expanding to RGB only for `encode_png` to scan and shrink back.
+        let (processed, _transform) = preprocess::preprocess_image(img, &opts);
+        match processed {
+            preprocess::PreprocessedImage::Gray { w, h, data } => {
+                encode_png_gray(w, h, &data).map(Prepared::Bytes)
+            }
+            preprocess::PreprocessedImage::Rgb(img) => {
+                encode_png(img.w, img.h, &img.data).map(Prepared::Bytes)
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gray_png_bytes_match_expanded_rgb_png() {
+        let gray = [10u8, 20, 30, 40];
+        let expanded: Vec<u8> = gray.iter().flat_map(|&g| [g, g, g]).collect();
+        let direct = encode_png_gray(2, 2, &gray).unwrap();
+        let via_rgb = encode_png(2, 2, &expanded).unwrap();
+        assert_eq!(direct, via_rgb);
+        let decoded = image::ImageReader::new(std::io::Cursor::new(direct))
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.to_luma8().into_raw(), gray);
+        assert!(encode_png_gray(2, 2, &gray[..3]).is_err());
+    }
 
     #[test]
     fn rgb_len_rejects_20k_square() {

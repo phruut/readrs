@@ -14,19 +14,20 @@ use rayon::prelude::*;
 pub const MAX_W: usize = 2100;
 pub const MAX_H: usize = 3000;
 
-#[derive(Clone, Copy, Default)]
-pub struct PreOpts {
+/// Per-call preprocessing flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreprocessOptions {
     pub resize: bool,
     pub denoise: bool,
     pub deskew: bool,
     pub binarize: bool,
 }
 
-impl PreOpts {
-    fn any_gray(&self) -> bool {
+impl PreprocessOptions {
+    pub(crate) fn any_gray(&self) -> bool {
         self.denoise || self.deskew || self.binarize
     }
-    pub fn any(&self) -> bool {
+    pub(crate) fn any(&self) -> bool {
         self.resize || self.any_gray()
     }
 }
@@ -115,10 +116,43 @@ impl Transform {
     }
 }
 
+/// Preprocessed pixels before any gray-to-RGB expansion. Gray-only steps
+/// (denoise, deskew, binarize) keep their single-channel buffer so the
+/// `prepare` PNG path can encode L8 directly; [`preprocess`] expands to RGB
+/// for the OCR path, which needs three planes.
+pub(crate) enum PreprocessedImage {
+    Rgb(ImageRgb),
+    Gray { w: usize, h: usize, data: Vec<u8> },
+}
+
+impl PreprocessedImage {
+    /// Expand gray pixels to RGB (identity for already-RGB pixels).
+    pub(crate) fn into_rgb(self) -> ImageRgb {
+        match self {
+            Self::Rgb(img) => img,
+            Self::Gray { w, h, data } => ImageRgb {
+                w,
+                h,
+                data: gray_to_rgb(&data),
+            },
+        }
+    }
+}
+
 /// Apply the enabled preprocessing steps to an RGB image, in optimal order.
 /// Returns the processed image and a transform mapping its coordinates back to
 /// the original image (so bounds stay aligned with the user's input).
-pub fn preprocess(img: ImageRgb, o: &PreOpts) -> (ImageRgb, Transform) {
+pub fn preprocess(img: ImageRgb, o: &PreprocessOptions) -> (ImageRgb, Transform) {
+    let (processed, transform) = preprocess_image(img, o);
+    (processed.into_rgb(), transform)
+}
+
+/// [`preprocess`] without the gray-to-RGB expansion: callers that only encode
+/// PNG keep the gray buffer and skip a 3x write plus re-scan.
+pub(crate) fn preprocess_image(
+    img: ImageRgb,
+    o: &PreprocessOptions,
+) -> (PreprocessedImage, Transform) {
     let (orig_w, orig_h) = (img.w, img.h);
     let mut img = img;
 
@@ -137,7 +171,7 @@ pub fn preprocess(img: ImageRgb, o: &PreOpts) -> (ImageRgb, Transform) {
     };
 
     if !o.any_gray() {
-        return (img, transform);
+        return (PreprocessedImage::Rgb(img), transform);
     }
 
     let dbg = crate::engine::debug_enabled();
@@ -196,10 +230,10 @@ pub fn preprocess(img: ImageRgb, o: &PreOpts) -> (ImageRgb, Transform) {
     }
 
     (
-        ImageRgb {
+        PreprocessedImage::Gray {
             w: gw,
             h: gh,
-            data: gray_to_rgb(&gray),
+            data: gray,
         },
         transform,
     )
@@ -653,6 +687,40 @@ mod tests {
             Transform::clamp_box([-1000, -1000, 100_000, 100_000], 640, 480),
             [0, 0, 640, 480]
         );
+    }
+
+    #[test]
+    fn gray_preprocess_matches_rgb_expansion() {
+        // The PNG shortcut keeps the gray buffer; expanding it must give
+        // exactly the pixels the OCR path has always produced.
+        let (w, h) = (24, 16);
+        let src: Vec<u8> = (0..w * h * 3).map(|i| ((i * 37) % 256) as u8).collect();
+        let make = || ImageRgb {
+            w,
+            h,
+            data: src.clone(),
+        };
+        let opts = PreprocessOptions {
+            binarize: true,
+            ..PreprocessOptions::default()
+        };
+        let (rgb, _) = preprocess(make(), &opts);
+        let (gray, _) = preprocess_image(make(), &opts);
+        let PreprocessedImage::Gray { w: gw, h: gh, data } = gray else {
+            panic!("binarize must stay grayscale");
+        };
+        assert_eq!((gw, gh), (w, h));
+        assert_eq!(data.len(), w * h);
+        assert_eq!(gray_to_rgb(&data), rgb.data);
+        // Resize-only keeps the RGB path untouched.
+        let (resized, _) = preprocess_image(
+            make(),
+            &PreprocessOptions {
+                resize: true,
+                ..PreprocessOptions::default()
+            },
+        );
+        assert!(matches!(resized, PreprocessedImage::Rgb(_)));
     }
 
     #[test]

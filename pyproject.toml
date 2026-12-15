@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "readrs"
-version = "2.0.1"
+version = "2.1.0"
 description = "readrs: fast CPU OCR for PaddleOCR PP-OCRv6 tiny/small/medium, with ONNX Runtime or OpenVINO inference, hardware-aware scheduling and multi-image recognition."
 readme = "README.md"
 requires-python = ">=3.8"

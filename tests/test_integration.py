@@ -277,6 +277,7 @@ def test_auto_orient_applies_exif_and_can_be_disabled():
     assert Image.open(io.BytesIO(eng.prepare(data))).size == upright.size
     assert Image.open(io.BytesIO(eng.prepare(data, auto_orient=False))).size == stored.size
     assert eng.prepare(data, auto_orient=False) == data
+    assert eng.prepare(data, auto_orient=False) is data
 
     # batch, base64 and det share the option
     assert "INFRAESTRUTURA" in norm(eng.ocr_batch([data])[0])
@@ -379,10 +380,6 @@ def test_affinity_is_respected():
     budgets = """
 import readrs
 c = readrs.OcrEngine().config
-if c['threads'] != 1:
-    # The runtime still reports all cores; the test is skipped by the parent.
-    print('AFFINITY_NOT_HONORED', c['threads'])
-    raise SystemExit(0)
 assert c['threads'] == c['det_threads'] == c['rec_workers'] == c['rayon_threads'] == 1, c
 """
     env = {k: v for k, v in os.environ.items() if not k.startswith(("OCR_", "REC_", "RAYON_"))}
@@ -413,13 +410,7 @@ os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
         [sys.executable, "-c", code], env=env, capture_output=True, text=True,
         timeout=60, check=False,
     )
-    assert out.returncode == 0, out.stderr
-    if "AFFINITY_NOT_HONORED" in out.stdout:
-        pytest.skip(
-            "readrs ignores the Windows affinity mask: physical_cores() uses "
-            "available_parallelism()/num_cpus, which report all host cores "
-            "(needs the hardware.rs affinity fix, C15)"
-        )
+    assert out.returncode == 0, out.stdout + out.stderr
 
 
 def test_concurrent_calls_are_safe():
@@ -481,6 +472,19 @@ def test_sparse_wide_jobs_match_batch_text_and_boxes():
         assert list(map(signature, eng.ocr_batch([data] * 3))) == [expected] * 3
         cfg = eng.config
         assert cfg["wide_rec_workers"] * cfg["wide_rec_threads"] <= cfg["threads"]
+
+
+@requires_ort
+def test_wide_pool_is_lazy_until_first_long_line(monkeypatch):
+    monkeypatch.delenv("REC_POOL", raising=False)
+    eng = readrs.OcrEngine(model_size="tiny", threads=4)
+    # No wide sessions exist at init; ordinary work never builds them.
+    assert eng.config["wide_rec_workers"] == 0
+    eng.ocr(_fixture("labels.png"))
+    assert eng.config["wide_rec_workers"] == 0
+    out = eng.ocr(_fixture("long-line.png"))
+    assert out["bounds"]
+    assert eng.config["wide_rec_workers"] >= 1
 
 
 def _signature(r):
@@ -674,6 +678,20 @@ def test_boolean_env_flags_treat_false_as_off(monkeypatch, capfd):
     cfg = readrs.OcrEngine(model_size="tiny", threads=2).config
     assert cfg["det_spin"] == 1
     assert "ignoring OCR_DET_SPIN" in capfd.readouterr().err
+
+    # OCR_MEMPAT / OCR_PREPACK have no config keys by design (return keys are
+    # unchanged), so they cannot be asserted via config. The observable
+    # contract is that readrs parses them at construction: the valid
+    # "false" values above were accepted and the engine built, and an
+    # unknown value now warns and keeps the default (MEMPAT off, PREPACK on).
+    monkeypatch.setenv("OCR_MEMPAT", "banana")
+    monkeypatch.setenv("OCR_PREPACK", "banana")
+    readrs.OcrEngine(model_size="tiny", threads=2)
+    err = capfd.readouterr().err
+    assert "ignoring OCR_MEMPAT" in err
+    assert "ignoring OCR_PREPACK" in err
+    monkeypatch.delenv("OCR_MEMPAT", raising=False)
+    monkeypatch.delenv("OCR_PREPACK", raising=False)
 
 
 def test_each_det_knob_alone_shifts_output():

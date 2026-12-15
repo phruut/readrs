@@ -105,6 +105,35 @@ pub(crate) fn cgroup_cpu_limit() -> Option<usize> {
     parse_cgroup_v1(&quota, &period)
 }
 
+/// Number of processors in a Windows process affinity mask.
+#[cfg(any(windows, test))]
+fn count_mask_bits(mask: usize) -> usize {
+    mask.count_ones() as usize
+}
+
+/// Process affinity on Windows via `GetProcessAffinityMask`: the count of
+/// allowed processors caps the reported CPU budget, so a process restricted
+/// to one bit reports one core. `None` (call failed or empty mask) leaves
+/// the host counts unchanged.
+#[cfg(windows)]
+fn process_affinity_count() -> Option<usize> {
+    type Handle = *mut std::ffi::c_void;
+    extern "system" {
+        fn GetCurrentProcess() -> Handle;
+        fn GetProcessAffinityMask(
+            process: Handle,
+            process_affinity_mask: *mut usize,
+            system_affinity_mask: *mut usize,
+        ) -> i32;
+    }
+    let mut mask = 0usize;
+    let mut system_mask = 0usize;
+    // SAFETY: both out-pointers reference initialized locals and the
+    // pseudo-handle from GetCurrentProcess needs no closing.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut mask, &mut system_mask) };
+    (ok != 0 && mask != 0).then(|| count_mask_bits(mask))
+}
+
 pub fn physical_cores() -> usize {
     let logical = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -112,7 +141,9 @@ pub fn physical_cores() -> usize {
         .max(1);
     #[cfg(target_os = "linux")]
     let quota = cgroup_cpu_limit().unwrap_or(usize::MAX);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    let quota = process_affinity_count().unwrap_or(usize::MAX);
+    #[cfg(not(any(target_os = "linux", windows)))]
     let quota = usize::MAX;
     #[cfg(target_os = "linux")]
     if let (Ok(status), Ok(cpuinfo)) = (
@@ -166,6 +197,14 @@ fn allowed_physical(cpuinfo: &str, allowed: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_mask_count_counts_allowed_processors() {
+        assert_eq!(count_mask_bits(0), 0);
+        assert_eq!(count_mask_bits(1), 1);
+        assert_eq!(count_mask_bits(0b1010), 2);
+        assert_eq!(count_mask_bits(usize::MAX), usize::BITS as usize);
+    }
 
     #[test]
     fn affinity_counts_smt_siblings_once_and_handles_last_block() {

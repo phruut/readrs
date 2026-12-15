@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "readrs"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "base64",
  "dirs",
@@ -1213,7 +1213,6 @@ dependencies = [
  "pyo3",
  "rayon",
  "ring",
- "serde",
  "serde_json",
  "ureq 2.12.1",
 ]
@@ -1335,7 +1334,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
 dependencies = [
  "serde_core",
- "serde_derive",
 ]
 
 [[package]]

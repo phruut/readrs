@@ -68,6 +68,7 @@ def test_ci_jobs_have_timeouts():
         "ov-download-check",
         "python38",
         "model-assets-check",
+        "release",
     ):
         assert "timeout-minutes:" in _job_block(name), name
 
@@ -80,16 +81,32 @@ def test_ci_lint_scope_and_clippy_targets():
     assert "--features openvino-backend --all-targets" in text
 
 
-def test_ci_weekly_asset_check_and_python38_floor():
+def test_ci_trigger_policy_no_schedule_and_smoke_gate():
     text = _ci()
-    assert re.search(r"schedule:\n(?:.*\n){1,6}?\s*- cron:", text)
+    # No automatic scheduled runs: the schedule trigger is gone entirely.
+    assert not re.search(r"^\s+schedule:", text, re.MULTILINE)
+    assert "- cron:" not in text
+    # Branch pushes run only the cheap smoke gate (no job-level `if:`).
+    for name in ("tests", "lint", "version-check"):
+        assert not re.search(r"^    if:", _job_block(name), re.MULTILINE), name
+    # `rust-only` and `model-assets-check` run only on tag pushes or manual
+    # dispatch -- never on branch pushes, PRs, or a schedule.
+    tag_or_dispatch = (
+        "github.event_name == 'workflow_dispatch' || "
+        "(github.event_name == 'push' && github.ref_type == 'tag')"
+    )
+    for name in ("rust-only", "model-assets-check"):
+        block = _job_block(name)
+        assert tag_or_dispatch in block, name
+        if_line = next(line for line in block.splitlines() if line.strip().startswith("if:"))
+        assert "schedule" not in if_line, if_line
     assets = _job_block("model-assets-check")
     assert 'gh release download "$tag"' in assets
     assert "GH_TOKEN: ${{ github.token }}" in assets
     assert "scripts/verify_model_manifest.py models-release" in assets
     assert "python-version: \"3.8\"" in _job_block("python38")
     assert "runs-on: ubuntu-22.04" in _job_block("python38")
-    # The download checks stay tag-only; the schedule covers asset hashes.
+    # The download checks stay tag-only.
     assert "startsWith(github.ref, 'refs/tags/v')" in _job_block("download-check")
     assert "startsWith(github.ref, 'refs/tags/v')" in _job_block("ov-download-check")
     # C1: the checkout supplies the manifest, which is the tag source of truth.
@@ -97,6 +114,32 @@ def test_ci_weekly_asset_check_and_python38_floor():
     assert "actions/checkout@" in download
     assert 'json.loads(Path("models/models.json")' in download
     assert "src/lib.rs" not in text and "models-v1" not in text
+
+
+def test_ci_license_checks_wired_and_release_gate():
+    text = _ci()
+    # Every wheel job runs the license-notice check; OV jobs keep the runtime
+    # check alongside it.
+    for name in ("linux", "windows", "macos", "linux-ov", "windows-ov", "macos-ov"):
+        assert "scripts/check_wheel_licenses.py dist/*.whl" in _job_block(name), name
+    for name in ("linux-ov", "windows-ov", "macos-ov"):
+        assert "scripts/check_wheel_runtime.py dist/*.whl" in _job_block(name), name
+    # The sdist job verifies notices and rejects model-weight members.
+    sdist = _job_block("sdist")
+    assert "scripts/check_wheel_licenses.py dist/*.tar.gz" in sdist
+    assert r"\.(onnx|xml|bin)$" in sdist
+    # The release job is gated on the python38 floor, has a timeout, and
+    # re-verifies license notices on the artifacts it attaches.
+    release = _job_block("release")
+    assert re.search(r"needs:.*python38", release)
+    assert "timeout-minutes:" in release
+    assert "scripts/check_wheel_licenses.py dist/*.whl dist/*.tar.gz" in release
+    # The python38 job derives the expected version from the package
+    # (Cargo.toml) instead of asserting a hardcoded release version.
+    python38 = _job_block("python38")
+    assert "Cargo.toml" in python38 and "EXPECTED_VERSION" in python38
+    assert "2.0.1" not in python38
+    assert not re.search(r"__version__ == '[0-9]", text)
 
 
 @requires_ov_both

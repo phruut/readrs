@@ -1,10 +1,10 @@
 [package]
 name = "readrs"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2021"
-# `ort-sys` requires 1.88, and `slice::as_chunks` in src/api.rs is stable
-# since 1.88.
-rust-version = "1.88"
+# `ort`/`ort-sys` 2.0.0-rc.15 require Rust 1.92, which also covers
+# `slice::as_chunks` in src/api.rs.
+rust-version = "1.92"
 license = "MIT"
 description = "readrs: fast CPU OCR for PaddleOCR PP-OCRv6 models, with Python bindings and ONNX Runtime or OpenVINO inference."
 repository = "https://github.com/phruut/readrs"
@@ -53,14 +53,15 @@ bundled-all = ["bundled-tiny", "bundled-small", "bundled-medium"]
 # backend). Requires OpenVINO native libs at build time (see src/ov_backend.rs);
 # default builds never compile it.
 openvino-backend = ["dep:openvino", "dep:openvino-sys"]
-# Extension-module linkage: skips libpython on Linux/macOS. Deliberately NOT a
-# default feature, because `cargo test --features python` needs a test binary
-# that links libpython (pyo3 only links it when extension-module is off). Wheel
-# builds enable it: maturin reads `features = ["python", "pyo3/extension-module"]`
-# from pyproject.toml, and CI invocations that pass their own `--features` must
+# Extension-module linkage (`pyo3/extension-module`): skips libpython on
+# Linux/macOS. Deliberately NOT a default feature, because
+# `cargo test --features python` needs a test binary that links libpython
+# (pyo3 only links it when extension-module is off). Wheel builds enable it:
+# maturin reads `features = ["python", "pyo3/extension-module"]` from
+# pyproject.toml, and CI invocations that pass their own `--features` must
 # repeat both explicitly (maturin ignores the pyproject list whenever the CLI
-# provides features).
-extension-module = ["python", "pyo3/extension-module"]
+# provides features). There is no `extension-module` alias feature; the
+# `pyo3/extension-module` spelling is the single spelling everywhere.
 
 [dependencies]
 # Optional so the default crate has no Python dependency. The abi3 floor stays
@@ -74,8 +75,6 @@ numpy = { version = "0.23", optional = true }
 # (and its binaries) out entirely.
 ort = { version = "=2.0.0-rc.15", default-features = false, optional = true, features = [
     "std",
-    "ndarray",
-    "tracing",
     "download-binaries",
     "tls-rustls",
     "copy-dylibs",
@@ -86,7 +85,6 @@ imageproc = { version = "0.25", default-features = false }
 rayon = "1"
 num_cpus = "1.17"
 base64 = "0.22"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # runtime download of sizes that aren't bundled; rustls to stay openssl-free
 ureq = { version = "2", default-features = false, features = ["tls"] }
@@ -104,10 +102,6 @@ openvino = { version = "=0.11.1", optional = true }
 # the crate's binding declares the variadic `ov_core_set_property` with fixed
 # arguments.
 openvino-sys = { version = "=0.11.1", optional = true }
-
-[dev-dependencies]
-# The ignored rust_api test decodes its PNG fixture to build ImageViews.
-image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
 opt-level = 3

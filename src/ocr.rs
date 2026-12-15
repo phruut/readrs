@@ -4,7 +4,7 @@
 
 use crate::cv;
 #[cfg(feature = "ort-backend")]
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{GraphOptimizationLevel, PrepackedWeights};
 #[cfg(feature = "ort-backend")]
 use ort::session::Session;
 #[cfg(feature = "ort-backend")]
@@ -57,6 +57,11 @@ pub const DEFAULT_REC_BATCH: usize = 1;
 /// physical core, small batches (~1-2 average-width crops) minimise latency.
 #[cfg(feature = "ort-backend")]
 pub const REC_BATCH_BUDGET: usize = 800;
+/// Cap for the `REC_BUDGET` env value: each recognition batch tensor holds
+/// `count * max_rec_width <= budget` crops' worth of `3 * 48` floats, so
+/// this bounds per-worker tensor memory. Above it, warn and clamp.
+#[cfg(feature = "ort-backend")]
+pub(crate) const MAX_REC_BUDGET: usize = 8192;
 
 /// Resolve one model input/output name from the session's reported names.
 ///
@@ -99,6 +104,26 @@ pub(crate) fn check_rec_batch(shape0: i64, expected: usize) -> Result<(), String
     Ok(())
 }
 
+/// Require the recognizer output to be exactly `[n, T, C]` with positive
+/// `T` and `C`. Extra trailing dimensions would otherwise be silently
+/// decoded as their first `T * C` values; a zero `T`/`C` would decode an
+/// empty string instead of failing the custom model clearly.
+pub(crate) fn check_rec_rank(shape: &[i64]) -> Result<(), String> {
+    if shape.len() != 3 {
+        return Err(format!(
+            "recognizer output has {} dims, expected exactly 3 ([n, T, C])",
+            shape.len()
+        ));
+    }
+    if shape[1] <= 0 || shape[2] <= 0 {
+        return Err(format!(
+            "recognizer output shape [{}, {}, {}], expected positive T and C in [n, T, C]",
+            shape[0], shape[1], shape[2]
+        ));
+    }
+    Ok(())
+}
+
 /// Require a non-empty detector probability map. A zero H or W makes the
 /// scanline flood fill divide by zero (`at / w`) or silently accept an empty
 /// map, so reject the shape before post-processing.
@@ -132,6 +157,101 @@ struct RecWorker {
     out_name: String,
 }
 
+/// Deferred sparse wide-line pool: everything needed to build those sessions
+/// on first qualifying use. The model bytes are an owned copy (the caller
+/// only lends them to `from_memory`); the copy and the shared prepacked
+/// container are dropped as soon as the pool exists.
+#[cfg(feature = "ort-backend")]
+struct WideRecSpec {
+    rec_bytes: Vec<u8>,
+    count: usize,
+    mempat: bool,
+    prepack: bool,
+    shared: PrepackedWeights,
+}
+
+#[cfg(feature = "ort-backend")]
+fn build_session(
+    env: &ort::environment::Environment,
+    bytes: &[u8],
+    intra_threads: usize,
+    spin: bool,
+    approximate_gelu: bool,
+    mempat: bool,
+    prepacked: Option<&PrepackedWeights>,
+) -> ort::Result<Session> {
+    let mut b = Session::builder(env)?
+        .with_optimization_level(GraphOptimizationLevel::Level3)?
+        .with_memory_pattern(mempat)?
+        .with_intra_op_spinning(spin)?
+        .with_config_entry("session.force_spinning_stop", "1")?
+        .with_intra_threads(intra_threads.max(1))?;
+    if approximate_gelu {
+        b = b.with_approximate_gelu()?;
+    }
+    if let Some(pw) = prepacked {
+        b = b.with_prepacked_weights(pw)?;
+    }
+    b.commit_from_memory(bytes)
+}
+
+/// Session-builder settings shared by every recognizer worker, eager or
+/// lazy. Borrowed for the duration of one build call.
+#[cfg(feature = "ort-backend")]
+struct RecBuild<'a> {
+    env: &'static ort::environment::Environment,
+    approximate_gelu: bool,
+    mempat: bool,
+    prepack: bool,
+    rec_spin: bool,
+    shared: &'a PrepackedWeights,
+    workers: &'a rayon::ThreadPool,
+}
+
+/// Build `count` recognizer sessions sharing one prepacked-weights
+/// container, in bounded parallel groups so graph optimization does not
+/// hold every model's transient memory at once.
+#[cfg(feature = "ort-backend")]
+fn build_rec_workers(
+    build: &RecBuild<'_>,
+    rec_bytes: &[u8],
+    count: usize,
+    intra_threads: usize,
+) -> ort::Result<Vec<RecWorker>> {
+    use rayon::prelude::*;
+    let mut result = Vec::with_capacity(count);
+    for start in (0..count).step_by(4) {
+        let group: ort::Result<Vec<_>> = build.workers.install(|| {
+            (start..(start + 4).min(count))
+                .into_par_iter()
+                .map(|_| {
+                    let session = build_session(
+                        build.env,
+                        rec_bytes,
+                        intra_threads,
+                        build.rec_spin,
+                        build.approximate_gelu,
+                        build.mempat,
+                        build.prepack.then_some(build.shared),
+                    )?;
+                    let in_names: Vec<&str> = session.inputs().iter().map(|o| o.name()).collect();
+                    let out_names: Vec<&str> = session.outputs().iter().map(|o| o.name()).collect();
+                    Ok(RecWorker {
+                        in_name: select_io_name(&in_names, "x", "recognizer input")
+                            .map_err(ort::Error::new)?,
+                        out_name: select_io_name(&out_names, "fetch_name_0", "recognizer output")
+                            .map_err(ort::Error::new)?,
+                        session,
+                        input: Vec::new(),
+                    })
+                })
+                .collect()
+        });
+        result.extend(group?);
+    }
+    Ok(result)
+}
+
 #[cfg(feature = "ort-backend")]
 // The model/label fields feed the Python `config` getter, which is feature-gated.
 #[cfg_attr(not(feature = "python"), allow(dead_code))]
@@ -145,7 +265,10 @@ pub struct Engine {
     /// Pool of recognition sessions, run concurrently across batches so the many
     /// small rec matmuls keep all cores busy (a single session under-utilizes them).
     rec: Vec<RecWorker>,
+    /// Sparse wide-line sessions, built lazily on first qualifying use;
+    /// empty while `wide_pending` is set (see `build_wide_rec`).
     wide_rec: Vec<RecWorker>,
+    wide_pending: Option<WideRecSpec>,
     wide_threads: usize,
     approximate_gelu: bool,
     det_spin: bool,
@@ -184,53 +307,33 @@ impl Engine {
     /// Build an engine from in-memory ONNX model bytes (bundled weights, local
     /// `model_dir` files, cache hits, or one-time downloads — resolved by the
     /// caller, so no files are needed here at runtime).
-    #[allow(clippy::too_many_arguments)]
     pub fn from_memory(
-        det_model: &str,
-        rec_model: &str,
         det_bytes: &[u8],
         rec_bytes: &[u8],
         char_dict: Vec<String>,
-        threads: usize,
-        det_threads: usize,
         rec_batch: usize,
-        box_thresh: f32,
-        det_thresh: f32,
-        det_unclip_ratio: f64,
-        det_max_candidates: usize,
-        text_score: f32,
-        det_use_dilation: bool,
-        rec_pool: usize,
-        det_max_side: i64,
+        resolved: &crate::engine::ResolvedEngineConfig,
     ) -> ort::Result<Self> {
+        let threads = resolved.threads;
+        let det_threads = resolved.det_threads;
+        let rec_pool = resolved.rec_pool;
         let approximate_gelu = crate::engine::env_bool("OCR_APPROX_GELU").unwrap_or(false);
         let mempat = crate::engine::env_bool("OCR_MEMPAT").unwrap_or(false);
         let prepack = crate::engine::env_bool("OCR_PREPACK").unwrap_or(true);
         let rec_spin = crate::engine::env_bool("OCR_REC_SPIN").unwrap_or(true);
         let det_spin = crate::engine::env_bool("OCR_DET_SPIN").unwrap_or(true);
         let env = environment()?;
-        let build = |bytes: &[u8],
-                     t: usize,
-                     spin: bool,
-                     pw: Option<&ort::session::builder::PrepackedWeights>|
-         -> ort::Result<Session> {
-            let mut b = Session::builder(env)?
-                .with_optimization_level(GraphOptimizationLevel::Level3)?
-                .with_memory_pattern(mempat)?
-                .with_intra_op_spinning(spin)?
-                .with_config_entry("session.force_spinning_stop", "1")?
-                .with_intra_threads(t.max(1))?;
-            if approximate_gelu {
-                b = b.with_approximate_gelu()?;
-            }
-            if let Some(pw) = pw {
-                b = b.with_prepacked_weights(pw)?;
-            }
-            b.commit_from_memory(bytes)
-        };
         // Spin only while Run is active. force_spinning_stop prevents idle
         // detector/recognizer threads stealing CPU from subsequent phases.
-        let det = build(det_bytes, det_threads.max(1), det_spin, None)?;
+        let det = build_session(
+            env,
+            det_bytes,
+            det_threads.max(1),
+            det_spin,
+            approximate_gelu,
+            mempat,
+            None,
+        )?;
         let det_in_names: Vec<&str> = det.inputs().iter().map(|o| o.name()).collect();
         let det_out_names: Vec<&str> = det.outputs().iter().map(|o| o.name()).collect();
         let det_in_name =
@@ -243,7 +346,7 @@ impl Engine {
         // not `pool` times (less memory, better cache reuse).
         let pool = rec_pool.clamp(1, threads.max(1));
         let per = (threads / pool).max(1);
-        let shared = ort::session::builder::PrepackedWeights::new();
+        let shared = PrepackedWeights::new();
         let workers = Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(
@@ -255,102 +358,77 @@ impl Engine {
                 .build()
                 .map_err(|e| ort::Error::new(e.to_string()))?,
         );
-        let build_workers = |count: usize, intra: usize| -> ort::Result<Vec<RecWorker>> {
-            use rayon::prelude::*;
-            let mut result = Vec::with_capacity(count);
-            // Bound simultaneous graph optimization and transient model memory.
-            for start in (0..count).step_by(4) {
-                let group: ort::Result<Vec<_>> = workers.install(|| {
-                    (start..(start + 4).min(count))
-                        .into_par_iter()
-                        .map(|_| {
-                            let session =
-                                build(rec_bytes, intra, rec_spin, prepack.then_some(&shared))?;
-                            let in_names: Vec<&str> =
-                                session.inputs().iter().map(|o| o.name()).collect();
-                            let out_names: Vec<&str> =
-                                session.outputs().iter().map(|o| o.name()).collect();
-                            Ok(RecWorker {
-                                in_name: select_io_name(&in_names, "x", "recognizer input")
-                                    .map_err(ort::Error::new)?,
-                                out_name: select_io_name(
-                                    &out_names,
-                                    "fetch_name_0",
-                                    "recognizer output",
-                                )
-                                .map_err(ort::Error::new)?,
-                                session,
-                                input: Vec::new(),
-                            })
-                        })
-                        .collect()
-                });
-                result.extend(group?);
-            }
-            Ok(result)
-        };
-        let rec = build_workers(pool, per)?;
-        // Sparse wide jobs use a small intra-op pool; dense jobs use the normal
-        // crop pool. These pools are never active at the same time.
-        let wide_threads = threads.clamp(1, 4);
-        let wide_rec = build_workers(
-            if wide_threads > per {
-                (threads / wide_threads).clamp(1, 4)
-            } else {
-                0
+        let rec = build_rec_workers(
+            &RecBuild {
+                env,
+                approximate_gelu,
+                mempat,
+                prepack,
+                rec_spin,
+                shared: &shared,
+                workers: &workers,
             },
-            wide_threads,
+            rec_bytes,
+            pool,
+            per,
         )?;
+        // Sparse wide jobs use a small intra-op pool; dense jobs use the normal
+        // crop pool. These pools are never active at the same time. The wide
+        // pool is built lazily on its first qualifying job: most engines only
+        // ever OCR ordinary documents, and three extra recognizer sessions
+        // cost tens of MB of RSS at init for nothing. The recognizer input/
+        // output names are already validated by the normal pool above (same
+        // bytes, same contract), so deferring changes no validation outcome.
+        let wide_threads = threads.clamp(1, 4);
+        let wide_count = if wide_threads > per {
+            (threads / wide_threads).clamp(1, 4)
+        } else {
+            0
+        };
+        let wide_pending = (wide_count > 0).then(|| WideRecSpec {
+            rec_bytes: rec_bytes.to_vec(),
+            count: wide_count,
+            mempat,
+            prepack,
+            shared,
+        });
         // CHARS = ["blank"] + dict + [" "]
         let mut chars = Vec::with_capacity(char_dict.len() + 2);
         chars.push("blank".to_string());
         chars.extend(char_dict);
         chars.push(" ".to_string());
         Ok(Engine {
-            det_model: det_model.to_string(),
-            rec_model: rec_model.to_string(),
+            det_model: resolved.det_size.clone(),
+            rec_model: resolved.rec_size.clone(),
             det,
             det_in_name,
             det_out_name,
             rec,
-            wide_rec,
+            wide_rec: Vec::new(),
+            wide_pending,
             wide_threads,
             workers,
             approximate_gelu,
             det_spin,
             rec_spin,
-            // provisional; `new_engine` overwrites both via `set_input_limits`
-            // with the values it resolves and validates once
-            rec_min_width: 320,
-            rec_budget: crate::engine::env_usize("REC_BUDGET").unwrap_or(REC_BATCH_BUDGET),
-            det_min_side: LIMIT_SIDE_LEN,
+            rec_min_width: resolved.rec_min_width,
+            rec_budget: crate::engine::env_usize_capped("REC_BUDGET", MAX_REC_BUDGET)
+                .unwrap_or(REC_BATCH_BUDGET),
+            det_min_side: resolved.det_min_side,
             det_input: Vec::new(),
             det_threads,
             rec_threads: per,
             threads,
             chars,
             rec_batch: rec_batch.max(1),
-            box_thresh,
-            det_thresh,
-            det_unclip_ratio,
-            det_max_candidates,
-            text_score,
-            det_use_dilation,
-            det_max_side: if det_max_side <= 0 {
-                MAX_SIDE_LIMIT
-            } else {
-                det_max_side
-            },
+            box_thresh: resolved.det_params.box_thresh,
+            det_thresh: resolved.det_params.det_thresh,
+            det_unclip_ratio: resolved.det_params.det_unclip_ratio,
+            det_max_candidates: resolved.det_params.det_max_candidates,
+            text_score: resolved.text_score,
+            det_use_dilation: resolved.det_params.det_use_dilation,
+            det_max_side: resolved.det_max_side,
         })
-    }
-
-    pub fn set_input_limits(&mut self, det_min: Option<i64>, rec_min: Option<usize>) {
-        if let Some(v) = det_min {
-            self.det_min_side = v;
-        }
-        if let Some(v) = rec_min {
-            self.rec_min_width = v;
-        }
     }
 
     #[cfg(feature = "python")]
@@ -394,6 +472,41 @@ impl Engine {
         ]
     }
 
+    /// Build the deferred wide-line pool on first qualifying use. On failure
+    /// the spec is restored, so a later call retries instead of silently
+    /// losing the pool; the error itself propagates to the caller.
+    fn build_wide_rec(&mut self) -> ort::Result<()> {
+        let Some(spec) = self.wide_pending.take() else {
+            return Ok(());
+        };
+        let built = (|| -> ort::Result<Vec<RecWorker>> {
+            build_rec_workers(
+                &RecBuild {
+                    env: environment()?,
+                    approximate_gelu: self.approximate_gelu,
+                    mempat: spec.mempat,
+                    prepack: spec.prepack,
+                    rec_spin: self.rec_spin,
+                    shared: &spec.shared,
+                    workers: &self.workers,
+                },
+                &spec.rec_bytes,
+                spec.count,
+                self.wide_threads,
+            )
+        })();
+        match built {
+            Ok(workers) => {
+                self.wide_rec = workers;
+                Ok(())
+            }
+            Err(e) => {
+                self.wide_pending = Some(spec);
+                Err(e)
+            }
+        }
+    }
+
     pub fn run(&mut self, img: &ImageRgb) -> ort::Result<Vec<OcrResult>> {
         let workers = Arc::clone(&self.workers);
         workers.install(|| {
@@ -406,13 +519,15 @@ impl Engine {
         })
     }
 
-    pub fn run_many(&mut self, images: &[ImageRgb]) -> ort::Result<Vec<Vec<OcrResult>>> {
+    pub fn run_many(&mut self, images: Vec<ImageRgb>) -> ort::Result<Vec<Vec<OcrResult>>> {
         let workers = Arc::clone(&self.workers);
         workers.install(|| {
-            let pages = images
-                .iter()
-                .map(|img| self.detect_crops(img))
-                .collect::<ort::Result<Vec<_>>>()?;
+            // Each page is dropped as soon as its crops exist, so full-page
+            // RGB buffers do not stay resident through shared recognition.
+            let mut pages = Vec::with_capacity(images.len());
+            for img in images {
+                pages.push(self.detect_crops(&img)?);
+            }
             let (crops, boxes, counts) = stack_pages(pages);
             let recognized = self.recognize(&crops, &boxes)?;
             Ok(split_page_results(recognized, &counts))
@@ -449,12 +564,9 @@ impl Engine {
         let dbg = crate::engine::debug_enabled();
         let t0 = std::time::Instant::now();
         // ---------- detection ----------
-        let (rw, rh) = prepare_det_input(
-            img,
-            self.det_max_side,
-            self.det_min_side,
-            &mut self.det_input,
-        );
+        let (rw, rh) = det_input_dims(img, self.det_max_side, self.det_min_side);
+        self.det_input.resize(3 * rw * rh, 0.0);
+        fill_det_input(img, rw, rh, &mut self.det_input);
         let tinf = std::time::Instant::now();
         let tensor = TensorRef::from_array_view(([1usize, 3, rh, rw], self.det_input.as_slice()))?;
         let params = DetParams {
@@ -528,12 +640,19 @@ impl Engine {
         jobs.sort_by_key(|&i| {
             std::cmp::Reverse(batches[i].len() * rec_widths[*batches[i].last().unwrap()])
         });
-        let chars = &self.chars;
-        let wide_threshold = if chars.len() <= 6906 { 2048 } else { 1024 };
-        let use_wide = jobs.len() <= self.wide_rec.len()
+        let wide_threshold = if self.chars.len() <= 6906 { 2048 } else { 1024 };
+        let wide_count = match &self.wide_pending {
+            Some(spec) => spec.count,
+            None => self.wide_rec.len(),
+        };
+        let use_wide = jobs.len() <= wide_count
             && batches
                 .iter()
                 .all(|batch| rec_widths[*batch.last().unwrap()] >= wide_threshold);
+        if use_wide && self.wide_pending.is_some() {
+            self.build_wide_rec()?;
+        }
+        let chars = &self.chars;
         let workers = if use_wide {
             &mut self.wide_rec
         } else {
@@ -609,12 +728,7 @@ fn rec_batch_run(
             ))
         })?
         .try_extract_tensor::<f32>()?;
-    if shape.len() < 3 {
-        return Err(ort::Error::new(format!(
-            "recognizer output has {} dims, expected 3",
-            shape.len()
-        )));
-    }
+    check_rec_rank(shape).map_err(ort::Error::new)?;
     check_rec_batch(shape[0], n).map_err(ort::Error::new)?;
     let (t, cls) = (shape[1] as usize, shape[2] as usize);
     let needed = n
@@ -978,27 +1092,25 @@ fn dilate_2x2(fg: &[u8], w: usize, h: usize) -> Vec<u8> {
 }
 
 /// DB post-process. Returns quad boxes in source-image coordinates.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn db_postprocess(
     pred: &[f32],
     pw: usize,
     ph: usize,
     src_w: usize,
     src_h: usize,
-    box_thresh: f32,
-    det_thresh: f32,
-    det_unclip_ratio: f64,
-    det_max_candidates: usize,
-    det_use_dilation: bool,
+    params: DetParams,
 ) -> Vec<[cv::Pt; 4]> {
     use rayon::prelude::*;
-    let mut fg: Vec<u8> = pred.par_iter().map(|&v| u8::from(v > det_thresh)).collect();
-    if det_use_dilation {
+    let mut fg: Vec<u8> = pred
+        .par_iter()
+        .map(|&v| u8::from(v > params.det_thresh))
+        .collect();
+    if params.det_use_dilation {
         fg = dilate_2x2(&fg, pw, ph);
     }
     // The cap bounds the component scan before box scores exist; it is a work
     // limit, not a top-N selection. Components after the cap are never scored.
-    let components = component_extrema(&mut fg, pw, ph, det_max_candidates);
+    let components = component_extrema(&mut fg, pw, ph, params.det_max_candidates);
 
     let width_scale = src_w as f64 / pw as f64;
     let height_scale = src_h as f64 / ph as f64;
@@ -1011,7 +1123,7 @@ pub(crate) fn db_postprocess(
                 return None;
             }
             let score = cv::box_score_fast(pred, pw, ph, &box1);
-            if box_thresh > score {
+            if params.box_thresh > score {
                 return None;
             }
             let area = cv::poly_area(&box1);
@@ -1019,7 +1131,7 @@ pub(crate) fn db_postprocess(
             if perim < 1e-6 {
                 return None;
             }
-            let dist = area * det_unclip_ratio / perim;
+            let dist = area * params.det_unclip_ratio / perim;
             let box2 = cv::unclip_rect(&box1, dist);
             let (box3, side3) = cv::min_area_rect(&box2);
             if side3 < DET_MIN_SIZE + 2.0 {
@@ -1142,18 +1254,22 @@ pub(crate) struct DetParams {
     pub det_use_dilation: bool,
 }
 
-/// Resize and normalize `img` into the detector input buffer.
-/// Returns the resized width and height.
-pub(crate) fn prepare_det_input(
+/// Detector input dims for `img` under the side limits; callers size their
+/// buffer (a `Vec` for ORT, a tensor for OpenVINO) from these first.
+pub(crate) fn det_input_dims(
     img: &ImageRgb,
     det_max_side: i64,
     det_min_side: i64,
-    input: &mut Vec<f32>,
 ) -> (usize, usize) {
+    det_resize_dims_with_min(img.w, img.h, det_max_side, det_min_side)
+}
+
+/// Resize and normalize `img` into an existing detector input slice of
+/// exactly `3 * rw * rh` floats (stride `rw`, no padding columns).
+pub(crate) fn fill_det_input(img: &ImageRgb, rw: usize, rh: usize, out: &mut [f32]) {
+    debug_assert_eq!(out.len(), 3 * rw * rh);
     let dbg = crate::engine::debug_enabled();
     let t = std::time::Instant::now();
-    let (rw, rh) = det_resize_dims_with_min(img.w, img.h, det_max_side, det_min_side);
-    input.resize(3 * rw * rh, 0.0);
     let alpha = [
         1.0 / (255.0 * DET_STD[0]),
         1.0 / (255.0 * DET_STD[1]),
@@ -1169,7 +1285,7 @@ pub(crate) fn prepare_det_input(
         rw,
         rh,
         rw,
-        input,
+        out,
         |v, c| v as f32 * alpha[c] + beta[c],
         true,
     );
@@ -1179,7 +1295,6 @@ pub(crate) fn prepare_det_input(
             t.elapsed().as_secs_f64()
         );
     }
-    (rw, rh)
 }
 
 pub(crate) fn check_det_dims(dims: usize) -> Result<(), String> {
@@ -1219,18 +1334,7 @@ pub(crate) fn postprocess_det(
             ph.saturating_mul(pw)
         ));
     }
-    let boxes = db_postprocess(
-        pred,
-        pw,
-        ph,
-        img.w,
-        img.h,
-        params.box_thresh,
-        params.det_thresh,
-        params.det_unclip_ratio,
-        params.det_max_candidates,
-        params.det_use_dilation,
-    );
+    let boxes = db_postprocess(pred, pw, ph, img.w, img.h, params);
     let boxes = sort_boxes(boxes);
     if crate::engine::debug_enabled() {
         eprintln!(
@@ -1578,6 +1682,49 @@ mod tests {
     }
 
     #[test]
+    fn stack_pages_preserves_counts_and_order_when_pages_are_consumed() {
+        // run_many consumes each page image after cropping; the stacked
+        // crops, boxes, and per-page counts must still split back in order.
+        let crop = |fill: u8| ImageRgb {
+            w: 1,
+            h: 1,
+            data: vec![fill; 3],
+        };
+        let pages = vec![
+            (
+                vec![crop(1), crop(2)],
+                vec![
+                    [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+                    [(1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0)],
+                ],
+            ),
+            (vec![], vec![]),
+            (
+                vec![crop(3)],
+                vec![[(1.0, 1.0), (2.0, 1.0), (2.0, 2.0), (1.0, 2.0)]],
+            ),
+        ];
+        let (crops, boxes, counts) = stack_pages(pages);
+        assert_eq!(counts, [2, 0, 1]);
+        assert_eq!(boxes.len(), 3);
+        assert_eq!(
+            crops.iter().map(|c| c.data[0]).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        let kept = |text: &str| {
+            Some(OcrResult {
+                text: text.to_string(),
+                score: 1.0,
+                box4: [0, 0, 1, 1],
+            })
+        };
+        let split = split_page_results(vec![kept("a"), kept("b"), kept("c")], &counts);
+        assert_eq!(split[0].len(), 2);
+        assert!(split[1].is_empty());
+        assert_eq!(split[2][0].text, "c");
+    }
+
+    #[test]
     fn det_resize_caps_long_side() {
         // large image: long side capped near max_side, rounded to a multiple of 32
         let (w, h) = det_resize_dims(2480, 3508, 1600);
@@ -1739,6 +1886,48 @@ mod tests {
         let chars = vec!["blank".to_string(), "A".to_string()];
         let err = ctc_decode(&chars, &[0.1, 0.9], 3, 2).unwrap_err();
         assert!(err.contains("expected at least"), "{err}");
+    }
+
+    #[test]
+    fn rec_rank_must_be_exactly_three_with_positive_t_and_c() {
+        assert!(check_rec_rank(&[1, 10, 95]).is_ok());
+        assert!(check_rec_rank(&[4, 10, 95]).is_ok()); // batch checked separately
+        for shape in [&[1, 95][..], &[1, 10, 95, 1][..], &[1, 10, 95, 2, 2][..]] {
+            let err = check_rec_rank(shape).unwrap_err();
+            assert!(err.contains("expected exactly 3"), "{err}");
+        }
+        for shape in [&[1, 0, 95][..], &[1, 10, 0][..], &[1, -1, 95][..]] {
+            let err = check_rec_rank(shape).unwrap_err();
+            assert!(err.contains("positive T and C"), "{err}");
+        }
+    }
+
+    #[test]
+    fn fill_det_input_writes_exact_detector_slice() {
+        // Both backends fill an exactly-sized `3 * rw * rh` slice (ORT Vec,
+        // OpenVINO tensor); a solid image must stay solid at the normalized
+        // black level in every plane, at boundary sizes too.
+        for (w, h) in [(1usize, 1usize), (37, 11), (320, 200)] {
+            let img = ImageRgb {
+                w,
+                h,
+                data: vec![0; w * h * 3],
+            };
+            let (rw, rh) = det_input_dims(&img, 1600, 736);
+            assert_eq!(rw % 32, 0);
+            assert_eq!(rh % 32, 0);
+            let mut out = vec![9.0f32; 3 * rw * rh];
+            fill_det_input(&img, rw, rh, &mut out);
+            for c in 0..3 {
+                let want = -DET_MEAN[c] / DET_STD[c];
+                assert!(
+                    out[c * rw * rh..(c + 1) * rw * rh]
+                        .iter()
+                        .all(|&v| (v - want).abs() < 1e-6),
+                    "plane {c} of {w}x{h} -> {rw}x{rh}"
+                );
+            }
+        }
     }
 
     #[test]

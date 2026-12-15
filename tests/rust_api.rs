@@ -74,8 +74,8 @@ fn ocr_batch_windows_match_single_calls() {
     options.model_size = ModelSize::Tiny;
     let engine = Engine::new(options).expect("build the engine");
 
-    let singles: Vec<String> = (0..3)
-        .map(|_| engine.ocr(view).expect("OCR one fixture").text)
+    let singles: Vec<_> = (0..3)
+        .map(|_| engine.ocr(view).expect("OCR one fixture"))
         .collect();
 
     let batch_options = BatchOptions {
@@ -88,10 +88,7 @@ fn ocr_batch_windows_match_single_calls() {
 
     assert_eq!(batched.len(), 3);
     for (output, single) in batched.iter().zip(&singles) {
-        assert_eq!(
-            &output.text, single,
-            "batch text differs from the single call"
-        );
+        assert_eq!(output, single, "batch output differs from the single call");
     }
 
     let empty = engine

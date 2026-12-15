@@ -57,9 +57,9 @@ fails early with a tailored message if a bundled feature is enabled without
 case); the message tells you to use a git clone or disable `bundled-*` and
 download weights at runtime.
 
-Requires Rust 1.88 or newer. ONNX Runtime is fetched automatically by the `ort`
-crate at build time and bundled into the wheel (statically linked into the
-extension on Windows).
+Requires Rust 1.92 or newer (`ort`/`ort-sys` 2.0.0-rc.15 require it). ONNX
+Runtime is fetched automatically by the `ort` crate at build time and bundled
+into the wheel (statically linked into the extension on Windows).
 
 The default crate is a pure Rust library. `cargo build --release`,
 `cargo test --release`,
@@ -126,8 +126,11 @@ local A/B builds; released wheels carry exactly one runtime.
 ```bash
 cargo fmt --check
 cargo clippy --release --locked --all-targets -- -D warnings
+cargo clippy --release --locked --features python,pyo3/extension-module --all-targets -- -D warnings
 cargo test --release --locked          # Rust unit tests (geometry, resize, CTC)
-ruff check tests benchmarks python scripts
+# Windows PowerShell rustdoc gate:
+#   $env:RUSTDOCFLAGS='-D warnings'; cargo doc --no-deps --locked
+uv run --no-sync ruff check tests benchmarks python scripts
 maturin develop --release              # then the Python integration tests:
 python -m pytest tests -q
 ```

@@ -1,13 +1,16 @@
 //! Public Rust engine, options and image input.
 
 use crate::engine::{
-    lock_engine, new_engine, run_det_image, run_ocr_batch_images, run_ocr_image, run_rec_images,
+    lock_engine, new_engine, run_batch_images, run_det_image, run_ocr_image, run_rec_images,
+    EngineConfig,
 };
 use crate::error::OcrError;
 use crate::input::decode_rgb;
 use crate::ocr::ImageRgb;
 use crate::output::{OcrOutput, PreparedImage, RecognizedText};
-use crate::preprocess::{self, PreOpts};
+use crate::preprocess;
+
+pub use crate::preprocess::PreprocessOptions;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -43,7 +46,7 @@ pub enum Backend {
 }
 
 impl Backend {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Default => crate::engine::default_backend(),
             Self::Ort => "ort",
@@ -56,6 +59,7 @@ impl Backend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
     Rgb8,
+    Bgr8,
     Rgba8,
     Bgra8,
     Gray8,
@@ -64,7 +68,7 @@ pub enum PixelFormat {
 impl PixelFormat {
     fn channels(self) -> usize {
         match self {
-            Self::Rgb8 => 3,
+            Self::Rgb8 | Self::Bgr8 => 3,
             Self::Rgba8 | Self::Bgra8 => 4,
             Self::Gray8 => 1,
         }
@@ -130,26 +134,6 @@ pub struct EngineOptions {
     pub cache_dir: Option<PathBuf>,
 }
 
-/// Per-call preprocessing flags.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PreprocessOptions {
-    pub resize: bool,
-    pub denoise: bool,
-    pub deskew: bool,
-    pub binarize: bool,
-}
-
-impl PreprocessOptions {
-    pub(crate) fn to_pre_opts(self) -> PreOpts {
-        PreOpts {
-            resize: self.resize,
-            denoise: self.denoise,
-            deskew: self.deskew,
-            binarize: self.binarize,
-        }
-    }
-}
-
 /// Options for [`Engine::ocr_batch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchOptions {
@@ -174,42 +158,47 @@ impl Default for BatchOptions {
 /// calls on one engine are serialized, while separate engines can run in
 /// parallel. Model downloads happen during [`Engine::new`] for sizes that are
 /// not bundled or cached.
+///
+/// This is the one engine state type: the Python `OcrEngine` and the shared
+/// default engine both store an `Engine`, and every construction goes through
+/// the crate-private `from_config` path, which keeps the backend label and weight
+/// provenance (`det_source`/`rec_source`/`model_dir`/`cache_dir`) with the
+/// engine for the Python `config` report.
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 pub struct Engine {
-    inner: Mutex<crate::engine::BackendEngine>,
+    pub(crate) inner: Mutex<crate::engine::BackendEngine>,
+    pub(crate) backend: &'static str,
+    pub(crate) det_source: &'static str,
+    pub(crate) rec_source: &'static str,
+    pub(crate) model_dir: Option<String>,
+    pub(crate) cache_dir: String,
 }
 
 impl Engine {
     /// Load the models and build an engine.
     pub fn new(options: EngineOptions) -> Result<Self, OcrError> {
-        let (inner, ..) = new_engine(
-            options.backend.as_str(),
-            options.model_size.as_str(),
-            options.det_model_size.map(ModelSize::as_str),
-            options.rec_model_size.map(ModelSize::as_str),
-            options.model_dir.as_deref(),
-            options.cache_dir.as_deref(),
-            options.threads,
-            options.rec_batch,
-            options.det_max_side,
-            options.det_min_side,
-            options.rec_min_width,
-            options.det_thresh,
-            options.det_box_thresh,
-            options.det_unclip_ratio,
-            options.det_max_candidates,
-            options.text_score,
-            options.det_use_dilation,
-        )?;
+        Self::from_config(EngineConfig::from(options))
+    }
+
+    /// The one crate-private construction path: resolve `config` once in
+    /// `new_engine` and keep its backend/provenance metadata on the engine.
+    pub(crate) fn from_config(config: EngineConfig) -> Result<Self, OcrError> {
+        let parts = new_engine(config)?;
         Ok(Self {
-            inner: Mutex::new(inner),
+            inner: Mutex::new(parts.engine),
+            backend: parts.backend,
+            det_source: parts.det_source,
+            rec_source: parts.rec_source,
+            model_dir: parts.model_dir,
+            cache_dir: parts.cache_dir,
         })
     }
 
-    /// OCR an image view without optional preprocessing. RGB, RGBA, BGRA and
-    /// gray8 pixels are accepted and converted to RGB.
+    /// OCR an image view without optional preprocessing. RGB, BGR, RGBA, BGRA
+    /// and gray8 pixels are accepted and converted to RGB.
     pub fn ocr(&self, image: ImageView<'_>) -> Result<OcrOutput, OcrError> {
         let image = image_to_rgb(&image)?;
-        run_ocr_image(&self.inner, image, PreOpts::default()).map_err(OcrError::engine)
+        run_ocr_image(&self.inner, image, PreprocessOptions::default()).map_err(OcrError::engine)
     }
 
     /// Decode JPEG, PNG, WebP, BMP, TIFF or GIF bytes and OCR them without
@@ -217,7 +206,7 @@ impl Engine {
     /// applied, so phone photos read upright; there is no Rust opt-out.
     pub fn ocr_bytes(&self, bytes: &[u8]) -> Result<OcrOutput, OcrError> {
         let image = decode_rgb(bytes, true).map_err(OcrError::engine)?;
-        run_ocr_image(&self.inner, image, PreOpts::default()).map_err(OcrError::engine)
+        run_ocr_image(&self.inner, image, PreprocessOptions::default()).map_err(OcrError::engine)
     }
 
     /// OCR several images, preserving order. Recognition work is shared across
@@ -230,17 +219,14 @@ impl Engine {
         if options.batch_size == 0 {
             return Err(OcrError::invalid_argument("batch_size must be positive"));
         }
-        let opts = options.preprocess.to_pre_opts();
+        let opts = options.preprocess;
         let mut output = Vec::with_capacity(images.len());
         for chunk in images.chunks(options.batch_size) {
             let window = chunk
                 .iter()
                 .map(image_to_rgb)
                 .collect::<Result<Vec<_>, _>>()?;
-            output.extend(
-                run_ocr_batch_images(&self.inner, window, opts, options.batch_size)
-                    .map_err(OcrError::engine)?,
-            );
+            output.extend(run_batch_images(&self.inner, window, opts).map_err(OcrError::engine)?);
         }
         Ok(output)
     }
@@ -270,7 +256,7 @@ impl Engine {
         options: PreprocessOptions,
     ) -> Result<PreparedImage, OcrError> {
         let image = image_to_rgb(&image)?;
-        let opts = options.to_pre_opts();
+        let opts = options;
         let image = if opts.any() {
             let workers = lock_engine(&self.inner)
                 .map_err(OcrError::engine)?
@@ -329,6 +315,13 @@ fn image_to_rgb(image: &ImageView<'_>) -> Result<ImageRgb, OcrError> {
             } else {
                 for y in 0..height {
                     data.extend_from_slice(row(y));
+                }
+            }
+        }
+        PixelFormat::Bgr8 => {
+            for y in 0..height {
+                for px in row(y).as_chunks::<3>().0 {
+                    data.extend_from_slice(&[px[2], px[1], px[0]]);
                 }
             }
         }
@@ -391,10 +384,12 @@ mod tests {
 
     #[test]
     fn channel_formats_convert_to_rgb() {
+        let bgr = [3, 2, 1, 6, 5, 4];
         let rgba = [1, 2, 3, 255, 4, 5, 6, 128];
         let bgra = [3, 2, 1, 255, 6, 5, 4, 128];
         let gray = [7u8, 8];
         let formats = [
+            (PixelFormat::Bgr8, &bgr[..]),
             (PixelFormat::Rgba8, &rgba[..]),
             (PixelFormat::Bgra8, &bgra[..]),
             (PixelFormat::Gray8, &gray[..]),
@@ -409,12 +404,55 @@ mod tests {
             };
             let rgb = image_to_rgb(&image).unwrap();
             let expected: &[u8] = match format {
-                PixelFormat::Rgba8 | PixelFormat::Bgra8 => &[1, 2, 3, 4, 5, 6],
+                PixelFormat::Bgr8 | PixelFormat::Rgba8 | PixelFormat::Bgra8 => &[1, 2, 3, 4, 5, 6],
                 PixelFormat::Gray8 => &[7, 7, 7, 8, 8, 8],
                 PixelFormat::Rgb8 => unreachable!(),
             };
             assert_eq!(rgb.data, expected, "{format:?}");
         }
+    }
+
+    #[test]
+    fn bgr_rows_skip_stride_padding() {
+        // BGR pixels swap to RGB per pixel; stride padding is skipped.
+        let data = [
+            3, 2, 1, 6, 5, 4, 9, 9, 9, 9, // row 0: two BGR pixels plus padding
+            9, 8, 7, 12, 11, 10, 9, 9, 9, 9, // row 1
+        ];
+        let image = ImageView {
+            data: &data,
+            width: 2,
+            height: 2,
+            stride: 10,
+            format: PixelFormat::Bgr8,
+        };
+        let rgb = image_to_rgb(&image).unwrap();
+        assert_eq!(rgb.data, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn bgr_invalid_views_name_the_problem() {
+        let data = [0u8; 12];
+        let short_stride = ImageView {
+            data: &data,
+            width: 2,
+            height: 1,
+            stride: 5,
+            format: PixelFormat::Bgr8,
+        };
+        let err = err_text(image_to_rgb(&short_stride).unwrap_err());
+        assert!(err.contains("stride"), "{err}");
+        assert!(err.contains("Bgr8"), "{err}");
+
+        let short_data = ImageView {
+            data: &data[..11],
+            width: 2,
+            height: 2,
+            stride: 6,
+            format: PixelFormat::Bgr8,
+        };
+        let err = err_text(image_to_rgb(&short_data).unwrap_err());
+        assert!(err.contains("too short"), "{err}");
     }
 
     #[test]

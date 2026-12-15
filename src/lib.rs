@@ -25,6 +25,16 @@
 //! # }
 //! ```
 //!
+//! [`ImageView`] accepts `Rgb8`, `Bgr8`, `Rgba8`, `Bgra8` and `Gray8` pixels;
+//! BGR inputs are swapped to RGB during conversion.
+//!
+//! `OcrOutput`, `OcrLine`, `RecognizedText`, `PreparedImage` and `OcrError`
+//! are `#[non_exhaustive]` — read their fields, do not construct them with
+//! struct literals. `EngineOptions`, `BatchOptions` and `PreprocessOptions`
+//! remain exhaustive. Resource bounds are validated at construction:
+//! `det_max_side` accepts 32..=8192 when positive (`<= 0` restores 4000), and
+//! the `REC_BUDGET` environment cap clamps at 8192.
+//!
 //! Model weights are optional at build time (cargo features `bundled-tiny`,
 //! `bundled-small`, `bundled-medium`; default wheel bundles nothing). Sizes
 //! that aren't embedded load from `model_dir`, the local cache, or a one-time

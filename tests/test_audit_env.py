@@ -46,6 +46,38 @@ def test_empty_batch_checks_batch_size_first():
         readrs.ocr_batch([], batch_size=0, colorspace="bogus")
 
 
+# ---- Phase 4: negative batch_size is ValueError on both paths -------------
+
+
+@pytest.mark.parametrize("value", [-1, 0])
+def test_batch_size_nonpositive_is_value_error_on_both_paths(value):
+    eng = _engine()
+    data = FIXTURE.read_bytes()
+    for call in (eng.ocr_batch, readrs.ocr_batch):
+        with pytest.raises(ValueError, match="batch_size must be positive") as exc:
+            call([], batch_size=value)
+        assert type(exc.value) is ValueError
+        with pytest.raises(ValueError, match="batch_size must be positive"):
+            call([data], batch_size=value)
+
+
+def test_engine_and_module_paths_agree():
+    """Parameter/return parity: shared helpers give identical results and
+    return keys through the engine method and module function paths."""
+    import base64
+
+    eng = _engine()
+    data = FIXTURE.read_bytes()
+    expected = eng.ocr(data)
+    assert set(expected) == {"text", "structured_text", "bounds"}
+    assert readrs.ocr(data) == expected
+    assert readrs.ocr_batch([data, data], batch_size=1) == eng.ocr_batch(
+        [data, data], batch_size=1
+    )
+    assert readrs.ocr_base64(base64.b64encode(data).decode()) == expected
+    assert readrs.prepare(data, binarize=True) == eng.prepare(data, binarize=True)
+
+
 # ---- C12: negative unsigned constructor args are ValueError ---------------
 
 
@@ -98,6 +130,35 @@ def test_env_value_above_cap_warns_and_clamps(monkeypatch, capfd):
     cfg = _engine().config
     assert cfg["rec_batch"] == 256
     assert "OCR_REC_BATCH=100000 exceeds cap 256" in capfd.readouterr().err
+
+
+# ---- Phase 1 bounds: det_max_side cap and REC_BUDGET cap -------------------
+
+
+@pytest.mark.parametrize("value", [8193, 2**40])
+def test_det_max_side_above_cap_is_rejected(value):
+    with pytest.raises(ValueError, match="det_max_side must be at most 8192") as exc:
+        readrs.OcrEngine(
+            model_size="tiny", model_dir=str(MODELS), threads=2, det_max_side=value
+        )
+    assert type(exc.value) is ValueError
+
+
+def test_det_max_side_at_cap_and_defaulting_values_are_accepted():
+    assert _engine(det_max_side=8192).config["det_max_side"] == 8192
+    assert _engine(det_max_side=32).config["det_max_side"] == 32
+    # Existing <= 0 behavior is unchanged: it restores the reference 4000.
+    assert _engine(det_max_side=0).config["det_max_side"] == 4000
+    assert _engine(det_max_side=-1).config["det_max_side"] == 4000
+
+
+def test_rec_budget_at_cap_and_above_cap_clamps(monkeypatch, capfd):
+    monkeypatch.setenv("REC_BUDGET", "8192")
+    assert _engine().config["rec_budget"] == 8192
+    monkeypatch.setenv("REC_BUDGET", "999999")
+    capfd.readouterr()
+    assert _engine().config["rec_budget"] == 8192
+    assert "REC_BUDGET=999999 exceeds cap 8192" in capfd.readouterr().err
 
 
 # ---- C12: env parse failures warn and fall back ---------------------------

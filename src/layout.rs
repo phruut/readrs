@@ -2,7 +2,6 @@
 //! with dynamic column/line detection, plus a bounds map.
 
 use crate::ocr::OcrResult;
-use serde::Serialize;
 
 /// Cap on spaces inserted between two items on one monospace line.
 const MAX_COLUMN_GAP: usize = 256;
@@ -15,11 +14,10 @@ const MIN_ROW_ALIGN_FRACTION: f64 = 0.6;
 /// Single characters outside this set are candidates for icon filtering.
 const REAL_SINGLE_CHARS: &str = "{}[]()<>.,;:!?+-*/=_|\\\"'#$%^&@~`";
 
-#[derive(Serialize)]
+/// One bounds entry. The Python dict keys (`topLeftCoord`, ...) are built
+/// by hand in `bindings.rs`; no serde derive is needed for that.
 pub struct Bound {
-    #[serde(rename = "topLeftCoord")]
     pub top_left: [i32; 2],
-    #[serde(rename = "bottomRightCoord")]
     pub bottom_right: [i32; 2],
     pub text: String,
     pub confidence: f32,

@@ -5,15 +5,18 @@ engine behind a PyO3 binding; neither requires Python packages for inference.
 
 ## Install
 
-The crate requires Rust 1.88 or newer (`ort-sys` requires it, and
-`src/api.rs` uses `slice::as_chunks`).
+The crate requires Rust 1.92 or newer (`ort`/`ort-sys` 2.0.0-rc.15 require
+it; `src/api.rs` also uses `slice::as_chunks`).
 
-```bash
-cargo add readrs
+The crate is not published on crates.io yet (`2.0.0` was the first Rust
+release; nothing since has changed that). Add the repository as a git
+dependency pinned to the current release tag, or as a path dependency:
+
+```toml
+readrs = { git = "https://github.com/phruut/readrs", tag = "v2.1.0" }
 ```
 
-`2.0.0` is the first Rust release. Until it is on crates.io, add the repository
-as a path or git dependency, or run the example from a checkout:
+Or run the example from a checkout:
 
 ```bash
 cargo run --example ocr -- tests/fixtures/document.png
@@ -107,9 +110,9 @@ pixels. To preprocess first, use `prepare` and pass `prepared.view()` to
 | `backend` | `Backend::Default` | `Default`, `Ort` or `OpenVino` |
 | `threads` | `None` | Total CPU budget; physical cores by default |
 | `rec_batch` | `None` | Recognition batch cap |
-| `det_max_side` | `None` | Detector longer-side cap |
+| `det_max_side` | `None` | Detector longer-side cap (32-8192 when positive; `<= 0` restores 4000) |
 | `det_min_side` | `None` | Detector minimum short side |
-| `rec_min_width` | `None` | Recognition padding floor |
+| `rec_min_width` | `None` | Recognition padding floor; on OpenVINO only buckets at or above the resolved floor compile (see [install.md](install.md)) |
 | `det_thresh` | `None` | Detection probability-map threshold |
 | `det_box_thresh` | `None` | Detection box-score threshold |
 | `det_unclip_ratio` | `None` | Detection unclip expansion ratio |
@@ -143,9 +146,10 @@ let output = engine.ocr(image)?;
 
 `stride` is the number of bytes between the starts of consecutive rows. A row
 needs at least `width * channels` bytes; extra padding is skipped. Supported
-formats are `Rgb8`, `Rgba8`, `Bgra8` and `Gray8`. Alpha is dropped and gray is
-expanded to RGB. A zero width or height, a short buffer, or a stride below the
-row width returns `OcrError::InvalidArgument`.
+formats are `Rgb8`, `Bgr8`, `Rgba8`, `Bgra8` and `Gray8`. `Bgr8` pixels are
+swapped to RGB, alpha is dropped and gray is expanded to RGB. A zero width or
+height, a short buffer, or a stride below the row width returns
+`OcrError::InvalidArgument`.
 
 `ocr_batch` takes `&[ImageView]` plus `BatchOptions`:
 
@@ -175,6 +179,12 @@ for line in output.lines {
     println!("{} {} {:?}", line.index, line.text, line.bounds);
 }
 ```
+
+`OcrOutput`, `OcrLine`, `RecognizedText`, `PreparedImage` and `OcrError` are
+`#[non_exhaustive]`: read their fields, do not construct them with struct
+literals or match `OcrError` exhaustively. `EngineOptions`, `BatchOptions` and
+`PreprocessOptions` stay exhaustive, so the struct-literal examples above and
+below remain valid.
 
 `OcrOutput.lines` is in detector order. `line.index` is the detector index for
 this call. `line.bounds` is `[left, top, right, bottom]` in the coordinates of
@@ -247,9 +257,14 @@ for an offline install. Bundled weights are built from a git clone with
 `bundled-tiny`, `bundled-small`, `bundled-medium` or `bundled-all`; the source
 archive does not carry the weights.
 
-The crate removes the Python dependency, not the inference runtime. ONNX Runtime
-or OpenVINO native libraries must be available at runtime as with any build of
-those runtimes.
+Runtime libraries depend on the backend. ONNX Runtime is statically linked
+into the binary (the `ort-backend` build downloads its binaries at build
+time; an offline builder points `ORT_LIB_LOCATION` at a local copy, which is
+still linked in), so a Rust binary using the default backend needs no
+separate runtime install. The released OpenVINO wheel vendors its runtime
+beside the extension module. Only a custom local OpenVINO build — linking
+this crate against a system or pip-installed OpenVINO — needs those native
+libraries available at build and run time.
 
 ## Threads
 
@@ -278,7 +293,6 @@ with `Box<dyn std::error::Error>`.
 | `openvino-backend` | no | OpenVINO inference instead of ONNX Runtime |
 | `python` | no | PyO3 and numpy; the Python extension module |
 | `glibc-compat` | no | Older-glibc symbol shims for the wheel; enabled by `python` |
-| `extension-module` | no | `python` plus `pyo3/extension-module`; wheel builds |
 | `bundled-tiny` | no | Embed tiny ONNX weights |
 | `bundled-small` | no | Embed small ONNX weights |
 | `bundled-medium` | no | Embed medium ONNX weights |

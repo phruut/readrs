@@ -77,7 +77,9 @@ binarize=False, colorspace="rgb", auto_orient=True)` processes bounded windows
 of **images**. It decodes and preprocesses in parallel and schedules recognition
 crops across pages. Each page keeps its own detector resolution and coordinate transform.
 `batch_size` controls the number of decoded pages resident in a window; it is
-independent of `rec_batch`. Input bytes are borrowed when possible. An empty
+independent of `rec_batch`. Input bytes are borrowed when possible, and numpy
+arrays are copied one window at a time, so peak copy memory grows with
+`batch_size`, not with the length of the input list. An empty
 list returns `[]`; invalid images raise an error with their zero-based input
 index.
 
@@ -173,11 +175,14 @@ Setting                                            Value
 
 ## Design decisions and limits
 
-These are deliberate tradeoffs in 2.0.0, not defects:
+These are deliberate tradeoffs, not defects:
 
-- **OpenVINO recognition buckets start at 320 px.** Short crops pad to 320 and
-  CTC ignores the trailing blanks, so text is unchanged but short crops can cost
-  more work than on ONNX Runtime.
+- **OpenVINO buckets are gated by `rec_min_width`.** Tiny compiles buckets
+  from 64 px, small from 96 px, and medium (the default) only from 320 px, so
+  short crops on tiny/small no longer pad all the way to 320. CTC ignores the
+  trailing blanks, but shorter padding changes context and can flip a fragile
+  glyph; set `rec_min_width=320` to restore the old seven-bucket behavior on
+  any size. `engine.config["rec_buckets"]` reports how many compiled.
 - **`det_max_candidates` is a raster-order pre-score cap** (default 3000), not a
   top-N by score. On very noisy pages a later high-score box may never be
   examined; raising the cap is the user-side remedy.

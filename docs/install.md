@@ -85,12 +85,31 @@ not kept, and the committed benchmark harnesses run ONNX Runtime only. Treat the
 range as a direction, not a guarantee. Run `benchmarks/cpu_latency.py` on your
 own CPU before choosing.
 
-OpenVINO recognition compiles one static model per width bucket. The smallest
-bucket is 320 px, so crops narrower than that pad to 320. The padding sits on
-the right and CTC ignores trailing blanks, so the text is unchanged. Narrower
-64/96/128/192 buckets were left out of 2.0 on purpose: each adds another
-compiled model, with more startup time and memory. Add them only with measured
-latency data.
+OpenVINO recognition compiles one static model per active width bucket
+(64/96/128/192/320/640/960/1280/1600/2240/3200 px; 256 and mid buckets were
+measured and left out — see [performance.md](performance.md)). Only buckets
+at or above the resolved `rec_min_width` compile: tiny (64) compiles all
+eleven, small (96) compiles ten (never the unreachable 64), and medium (320,
+the default) still compiles only the seven wide buckets. Set
+`rec_min_width=320` on any size to restore the seven-bucket floor exactly.
+`engine.config["rec_buckets"]` reports the active compiled count. Padding
+sits on the right and CTC ignores trailing blanks, but narrower padding
+changes context: clean short crops read identically, while a few fragile
+glyphs on dense pages can flip — validate your documents if that matters.
+
+The OpenVINO CPU plugin may select bfloat16 compute by default on supporting
+hardware. That precision default, not bucket padding, is the main reason
+OpenVINO text and confidences drift from the ONNX Runtime FP32 path.
+
+Set `OV_CACHE_DIR` to a directory to cache compiled-model blobs on disk and
+skip most recompilation on later starts (measured: tiny warm init about
+half the cold time). Unset (the default) writes nothing. Blobs are keyed by
+model, OpenVINO version, and compile properties, so upgrades and weight
+changes recompile automatically and orphaned blobs just sit there until you
+delete the directory; changing thread/stream settings can add fresh entries.
+Budget roughly 28 MB for tiny and 115 MB more per additional size on disk,
+and delete the directory to reclaim or reset it. An unusable path (for
+example a regular file) warns and disables the cache instead of failing.
 
 The ONNX Runtime build links ONNX Runtime 1.31.0. `readrs.__runtime_build__`
 reports the linked runtime.

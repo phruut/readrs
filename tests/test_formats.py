@@ -7,6 +7,9 @@ advertised decoder formats, the BGR path on every entry point, and the
 import io
 import os
 import re
+import subprocess
+import sys
+import textwrap
 
 import numpy as np
 import pytest
@@ -124,6 +127,9 @@ def test_prepare_no_flag_and_array_branches():
     # Encoded bytes with no orientation tag and no options: byte pass-through.
     assert engine.prepare(data) == data
     assert readrs.prepare(data) == data
+    # The pass-through returns the caller's bytes object, not a copy.
+    assert engine.prepare(data) is data
+    assert readrs.prepare(data) is data
 
     # No flag but return_array=True: the decoded, layout-converted array.
     out = engine.prepare(data, return_array=True)
@@ -138,9 +144,65 @@ def test_prepare_no_flag_and_array_branches():
     assert np.array_equal(engine.prepare(rgb), rgb)
 
 
+def test_module_prepare_needs_no_models(tmp_path):
+    """Module-level prepare is preprocessing-only: it must never resolve or
+    download weights. With a missing model dir and a cache root that is a
+    regular file (any download attempt would fail), it still works, driven
+    by a fresh subprocess whose OCR_THREADS=1 sizes its shared pool."""
+    cache_file = tmp_path / "cache-root-is-a-file"
+    cache_file.write_text("not a directory")
+    code = textwrap.dedent(f"""
+        import numpy as np
+        import readrs
+        from PIL import Image
+
+        data = open({FIXTURE!r}, "rb").read()
+        out = readrs.prepare(data, binarize=True)
+        assert out[1:4] == b"PNG", out[:8]
+        arr = np.asarray(Image.open({FIXTURE!r}).convert("RGB"))
+        prepared = readrs.prepare(arr, denoise=True, return_array=True)
+        assert prepared.ndim == 3 and prepared.shape[2] == 3
+        assert readrs.prepare(data) is data
+        print("module prepare OK")
+    """)
+    env = {
+        **os.environ,
+        "READRS_MODEL_DIR": str(tmp_path / "missing-models"),
+        "READRS_CACHE_DIR": str(cache_file),
+        "OCR_THREADS": "1",
+    }
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=env,
+        cwd=os.path.dirname(HERE),
+        check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    assert "module prepare OK" in out.stdout
+
+
 def test_rec_applies_exif_orientation_on_tagged_bytes():
     """rec() honors the EXIF tag on encoded crops, like ocr/det/batch/base64."""
-    upright = Image.open(FIXTURE).convert("RGB").crop((0, 0, 600, 200))
+    # Render one readable word instead of cropping the busy document corner:
+    # the corner reads as a single low-confidence glyph whose exact character
+    # flips with any numeric drift (JPEG artifacts, bf16, bucket padding),
+    # which says nothing about orientation. A clean word reads identically
+    # through the PNG and JPEG+EXIF paths on either backend.
+    from PIL import ImageDraw, ImageFont
+
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", 36)
+    except OSError:
+        try:
+            font = ImageFont.truetype("arial.ttf", 36)
+        except OSError:
+            font = ImageFont.load_default()
+    canvas = Image.new("RGB", (320, 80), "white")
+    ImageDraw.Draw(canvas).text((10, 20), "Hello", fill="black", font=font)
+    upright = canvas.crop((0, 8, 220, 68))
     stored = upright.rotate(90, expand=True)
     exif = Image.Exif()
     exif[0x0112] = 6

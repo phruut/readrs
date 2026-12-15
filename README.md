@@ -13,8 +13,9 @@ OpenCV, PaddlePaddle, or Python inference dependency.
   `ocr_base64`.
 - PP-OCRv6 detection and recognition at `tiny`, `small`, `medium`, and mixed
   sizes per engine.
-- RGB, RGBA, BGRA, or gray pixel views in Rust, accepted as borrowed views
-  and converted to the engine's RGB buffer internally.
+- RGB, BGR, RGBA, BGRA, or gray pixel views in Rust (`PixelFormat::Bgr8`
+  swaps BGR to RGB), accepted as borrowed views and converted to the
+  engine's RGB buffer internally.
 - Python input as bytes, base64, or C-contiguous `uint8` arrays; arrays avoid
   the codec round trip. `prepare(..., return_array=True)` returns an array.
 - `text` in reading order, `structured_text` keeping columns and indentation,
@@ -36,7 +37,7 @@ readrs is not on crates.io yet. Add it as a git dependency pinned to the
 current release tag:
 
 ```toml
-readrs = { git = "https://github.com/phruut/readrs", tag = "v2.0.1" }
+readrs = { git = "https://github.com/phruut/readrs", tag = "v2.1.0" }
 ```
 
 ONNX Runtime is the default feature. Unless `model_dir` or `READRS_MODEL_DIR`

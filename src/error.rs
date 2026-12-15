@@ -3,6 +3,7 @@
 use std::fmt;
 
 /// Failure from engine construction, model resolution or an OCR call.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OcrError {
     /// A caller-supplied value is invalid. Maps to `ValueError` in Python.

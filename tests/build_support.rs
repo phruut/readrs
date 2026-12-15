@@ -4,8 +4,9 @@
 //! integration target includes the same modules by path and runs their tests
 //! like any other. `build.rs` includes `build-support/mod.rs` the same way.
 
-// Only the Mach-O helpers are exercised here; the OpenVINO staging entry
-// points are compiled for build.rs and would otherwise read as unused.
+// Both the Mach-O helpers and the OpenVINO staging helpers in
+// `build-support/` are exercised through this target; `allow(dead_code)`
+// covers entry points that only `build.rs` calls.
 #![allow(dead_code)]
 
 #[path = "../build-support/mod.rs"]

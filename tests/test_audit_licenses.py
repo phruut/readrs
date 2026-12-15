@@ -187,8 +187,11 @@ def test_sdist_carries_all_notices():
         pytest.skip("no built sdist available; set READRS_LICENSE_ARTIFACTS")
     for path in paths:
         with tarfile.open(path) as tf:
-            bases = {os.path.basename(n).lower() for n in tf.getnames()}
+            names = tf.getnames()
+            bases = {os.path.basename(n).lower() for n in names}
             assert "license" in bases
             assert "third_party_licenses.md" in bases
             for filename, _, _ in NOTICES.values():
                 assert filename.lower() in bases, f"{path}: {filename} missing"
+            weights = [n for n in names if n.lower().endswith((".onnx", ".xml", ".bin"))]
+            assert not weights, f"{path}: sdist contains model weights: {weights}"

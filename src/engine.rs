@@ -26,19 +26,111 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Hard caps for user-supplied resource budgets. Constructor values above
 /// these fail with `ValueError`; env values warn and clamp instead.
+/// `MAX_DET_MAX_SIDE` bounds the detector input tensor (`3 * W * H` floats
+/// with both sides at the cap).
 pub(crate) const MAX_THREADS: usize = 1024;
 pub(crate) const MAX_REC_BATCH: usize = 256;
+pub(crate) const MAX_DET_MAX_SIDE: i64 = 8192;
+
+/// Raw owned inputs for one engine construction, before any validation,
+/// env override, or default is applied. `new_engine` resolves these once.
+pub(crate) struct EngineConfig {
+    pub(crate) backend: String,
+    pub(crate) model_size: String,
+    pub(crate) det_model_size: Option<String>,
+    pub(crate) rec_model_size: Option<String>,
+    pub(crate) model_dir: Option<std::path::PathBuf>,
+    pub(crate) cache_dir: Option<std::path::PathBuf>,
+    pub(crate) threads: Option<usize>,
+    pub(crate) rec_batch: Option<usize>,
+    pub(crate) det_max_side: Option<i64>,
+    pub(crate) det_min_side: Option<i64>,
+    pub(crate) rec_min_width: Option<usize>,
+    pub(crate) det_thresh: Option<f32>,
+    pub(crate) det_box_thresh: Option<f32>,
+    pub(crate) det_unclip_ratio: Option<f64>,
+    pub(crate) det_max_candidates: Option<usize>,
+    pub(crate) text_score: Option<f32>,
+    pub(crate) det_use_dilation: Option<bool>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_backend().to_string(),
+            model_size: "tiny".to_string(),
+            det_model_size: None,
+            rec_model_size: None,
+            model_dir: None,
+            cache_dir: None,
+            threads: None,
+            rec_batch: None,
+            det_max_side: None,
+            det_min_side: None,
+            rec_min_width: None,
+            det_thresh: None,
+            det_box_thresh: None,
+            det_unclip_ratio: None,
+            det_max_candidates: None,
+            text_score: None,
+            det_use_dilation: None,
+        }
+    }
+}
+
+impl From<crate::api::EngineOptions> for EngineConfig {
+    fn from(options: crate::api::EngineOptions) -> Self {
+        Self {
+            backend: options.backend.as_str().to_string(),
+            model_size: options.model_size.as_str().to_string(),
+            det_model_size: options.det_model_size.map(|s| s.as_str().to_string()),
+            rec_model_size: options.rec_model_size.map(|s| s.as_str().to_string()),
+            model_dir: options.model_dir,
+            cache_dir: options.cache_dir,
+            threads: options.threads,
+            rec_batch: options.rec_batch,
+            det_max_side: options.det_max_side,
+            det_min_side: options.det_min_side,
+            rec_min_width: options.rec_min_width,
+            det_thresh: options.det_thresh,
+            det_box_thresh: options.det_box_thresh,
+            det_unclip_ratio: options.det_unclip_ratio,
+            det_max_candidates: options.det_max_candidates,
+            text_score: options.text_score,
+            det_use_dilation: options.det_use_dilation,
+        }
+    }
+}
+
+/// Validated, normalized values shared by both backend constructors:
+/// per-stage sizes, thread/pool budget, detector/recognition knobs, and the
+/// resolved input limits. `rec_min_width` is included so OpenVINO bucket
+/// gating can use it at construction.
+pub(crate) struct ResolvedEngineConfig {
+    pub(crate) det_size: String,
+    pub(crate) rec_size: String,
+    pub(crate) threads: usize,
+    pub(crate) det_threads: usize,
+    pub(crate) rec_pool: usize,
+    pub(crate) det_params: ocr::DetParams,
+    pub(crate) text_score: f32,
+    pub(crate) det_max_side: i64,
+    pub(crate) det_min_side: i64,
+    pub(crate) rec_min_width: usize,
+}
 
 /// Construction result: engine, validated backend label, detection source,
-/// recognition source, resolved model dir, resolved cache dir.
-pub(crate) type EngineParts = (
-    BackendEngine,
-    &'static str,
-    &'static str,
-    &'static str,
-    Option<String>,
-    String,
-);
+/// recognition source, resolved model dir, resolved cache dir. The label and
+/// provenance fields feed the Python `config` getter, which is feature-gated.
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
+pub(crate) struct EngineParts {
+    pub(crate) engine: BackendEngine,
+    pub(crate) backend: &'static str,
+    pub(crate) det_source: &'static str,
+    pub(crate) rec_source: &'static str,
+    pub(crate) model_dir: Option<String>,
+    pub(crate) cache_dir: String,
+}
 
 /// Inference backend behind an engine. One backend is compiled per released
 /// wheel: ORT in the default wheel, OpenVINO in the `readrs-openvino`
@@ -86,7 +178,7 @@ impl BackendEngine {
         }
     }
 
-    fn run_many(&mut self, images: &[ImageRgb]) -> Result<Vec<Vec<ocr::OcrResult>>, String> {
+    fn run_many(&mut self, images: Vec<ImageRgb>) -> Result<Vec<Vec<ocr::OcrResult>>, String> {
         match self {
             #[cfg(feature = "ort-backend")]
             BackendEngine::Ort(e) => e.run_many(images).map_err(|e| e.to_string()),
@@ -114,17 +206,6 @@ impl BackendEngine {
             BackendEngine::Ort(e) => e.det(img).map_err(|e| e.to_string()),
             #[cfg(feature = "openvino-backend")]
             BackendEngine::Ov(e) => e.det(img),
-            #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
-            BackendEngine::Unsupported => unreachable!("readrs requires a backend feature"),
-        }
-    }
-
-    fn set_input_limits(&mut self, det_min: Option<i64>, rec_min: Option<usize>) {
-        match self {
-            #[cfg(feature = "ort-backend")]
-            BackendEngine::Ort(e) => e.set_input_limits(det_min, rec_min),
-            #[cfg(feature = "openvino-backend")]
-            BackendEngine::Ov(e) => e.set_input_limits(det_min, rec_min),
             #[cfg(not(any(feature = "ort-backend", feature = "openvino-backend")))]
             BackendEngine::Unsupported => unreachable!("readrs requires a backend feature"),
         }
@@ -276,31 +357,31 @@ pub(crate) fn default_backend() -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn new_engine(
-    backend: &str,
-    model_size: &str,
-    det_model_size: Option<&str>,
-    rec_model_size: Option<&str>,
-    model_dir: Option<&std::path::Path>,
-    cache_dir: Option<&std::path::Path>,
-    threads: Option<usize>,
-    rec_batch: Option<usize>,
-    det_max_side: Option<i64>,
-    det_min_side: Option<i64>,
-    rec_min_width: Option<usize>,
-    det_thresh: Option<f32>,
-    det_box_thresh: Option<f32>,
-    det_unclip_ratio: Option<f64>,
-    det_max_candidates: Option<usize>,
-    text_score: Option<f32>,
-    det_use_dilation: Option<bool>,
-) -> Result<EngineParts, OcrError> {
+pub(crate) fn new_engine(config: EngineConfig) -> Result<EngineParts, OcrError> {
+    let EngineConfig {
+        backend,
+        model_size,
+        det_model_size,
+        rec_model_size,
+        model_dir,
+        cache_dir,
+        threads,
+        rec_batch,
+        det_max_side,
+        det_min_side,
+        rec_min_width,
+        det_thresh,
+        det_box_thresh,
+        det_unclip_ratio,
+        det_max_candidates,
+        text_score,
+        det_use_dilation,
+    } = config;
     // sizes first: a bad model_size must fail even when both per-side sizes
     // override it, and every knob is validated before any cache/download work
-    check_size(model_size)?;
-    let det_size = det_model_size.unwrap_or(model_size);
-    let rec_size = rec_model_size.unwrap_or(model_size);
+    check_size(&model_size)?;
+    let det_size = det_model_size.as_deref().unwrap_or(&model_size);
+    let rec_size = rec_model_size.as_deref().unwrap_or(&model_size);
     check_size(det_size)?;
     check_size(rec_size)?;
     for (name, value, cap) in [
@@ -326,9 +407,14 @@ pub(crate) fn new_engine(
             "det_max_side must be at least 32 (or <=0 for 4000); det_min_side must be nonnegative",
         ));
     }
+    if let Some(v) = det_max_side.filter(|&v| v > MAX_DET_MAX_SIDE) {
+        return Err(OcrError::invalid_argument(format!(
+            "det_max_side must be at most {MAX_DET_MAX_SIDE} (or <=0 for 4000); got {v}"
+        )));
+    }
     // The env override for the detector floor is resolved exactly once here,
     // with the same nonnegativity rule as the argument. An unusable value
-    // warns and falls back to the per-size default applied by set_input_limits.
+    // warns and falls back to `LIMIT_SIDE_LEN` in the resolved config below.
     let det_min_side = det_min_side.or_else(|| {
         let v = env_i64("OCR_DET_MIN_SIDE")?;
         if v < 0 {
@@ -385,7 +471,7 @@ pub(crate) fn new_engine(
             "text_score must be between 0.0 and 1.0",
         ));
     }
-    let backend = validate_backend(backend)?;
+    let backend = validate_backend(&backend)?;
     let det_use_dilation = det_use_dilation
         .or_else(|| env_bool("OCR_DET_USE_DILATION"))
         .unwrap_or(false);
@@ -405,10 +491,15 @@ pub(crate) fn new_engine(
             env_usize_capped("OCR_THREADS", MAX_THREADS).unwrap_or_else(hardware::physical_cores)
         })
         .max(1);
-    let dir = resolve_model_dir(model_dir);
-    let cache = cache_root(resolve_cache_dir(cache_dir).as_deref())?;
+    let dir = resolve_model_dir(model_dir.as_deref());
+    let cache = cache_root(resolve_cache_dir(cache_dir.as_deref()).as_deref())?;
     let det_t = env_usize("OCR_DET_THREADS").unwrap_or(t.min(8)).clamp(1, t);
-    let det_max = det_max_side.unwrap_or(ocr::DEFAULT_DET_MAX_SIDE);
+    // The one `det_max_side` normalization: unset keeps the 1600 default and
+    // an explicit non-positive value restores the 4000 reference cap.
+    let det_max = match det_max_side.unwrap_or(ocr::DEFAULT_DET_MAX_SIDE) {
+        v if v <= 0 => ocr::MAX_SIDE_LIMIT,
+        v => v,
+    };
     let pool = env_usize("REC_POOL")
         .unwrap_or(if backend == "ov" {
             // Measured: the OV worker pool scales inversely past ~2 workers
@@ -420,26 +511,31 @@ pub(crate) fn new_engine(
             t.min(if rec_size == "medium" { 8 } else { 32 })
         })
         .clamp(1, t);
-    if backend == "ov" {
-        #[cfg(feature = "openvino-backend")]
-        return new_ov_engine(
-            det_size,
-            rec_size,
-            model_dir,
-            dir.as_deref(),
-            cache.as_path(),
-            t,
-            det_t,
-            pool,
-            det_max,
-            det_box_thresh,
+    let resolved = ResolvedEngineConfig {
+        det_size: det_size.to_string(),
+        rec_size: rec_size.to_string(),
+        threads: t,
+        det_threads: det_t,
+        rec_pool: pool,
+        det_params: ocr::DetParams {
+            box_thresh: det_box_thresh,
             det_thresh,
             det_unclip_ratio,
             det_max_candidates,
-            text_score,
             det_use_dilation,
-            det_min_side,
-            width,
+        },
+        text_score,
+        det_max_side: det_max,
+        det_min_side: det_min_side.unwrap_or(ocr::LIMIT_SIDE_LEN),
+        rec_min_width: width,
+    };
+    if backend == "ov" {
+        #[cfg(feature = "openvino-backend")]
+        return new_ov_engine(
+            &resolved,
+            model_dir.as_deref(),
+            dir.as_deref(),
+            cache.as_path(),
         );
         #[cfg(not(feature = "openvino-backend"))]
         return Err(OcrError::engine(
@@ -459,31 +555,20 @@ pub(crate) fn new_engine(
         let rb = rec_batch.unwrap_or_else(|| {
             env_usize_capped("OCR_REC_BATCH", MAX_REC_BATCH).unwrap_or(ocr::DEFAULT_REC_BATCH)
         });
-        let mut engine = BackendEngine::Ort(
-            Engine::from_memory(
-                det_size,
-                rec_size,
-                &det_bytes,
-                &rec_bytes,
-                dict,
-                t,
-                det_t,
-                rb,
-                det_box_thresh,
-                det_thresh,
-                det_unclip_ratio,
-                det_max_candidates,
-                text_score,
-                det_use_dilation,
-                pool,
-                det_max,
-            )
-            .map_err(|e| OcrError::engine(format!("failed to init OCR engine: {e}")))?,
+        let engine = BackendEngine::Ort(
+            Engine::from_memory(&det_bytes, &rec_bytes, dict, rb, &resolved)
+                .map_err(|e| OcrError::engine(format!("failed to init OCR engine: {e}")))?,
         );
-        engine.set_input_limits(det_min_side, Some(width));
         let dir_str = dir.map(|p| p.to_string_lossy().into_owned());
         let cache_str = cache.to_string_lossy().into_owned();
-        Ok((engine, backend, det_source, rec_source, dir_str, cache_str))
+        Ok(EngineParts {
+            engine,
+            backend,
+            det_source,
+            rec_source,
+            model_dir: dir_str,
+            cache_dir: cache_str,
+        })
     }
 }
 
@@ -491,64 +576,50 @@ pub(crate) fn new_engine(
 /// of ONNX bytes. `rec_batch` is always singleton here (static bucket
 /// shapes), so any user value is ignored and `config` reports 1.
 #[cfg(feature = "openvino-backend")]
-#[allow(clippy::too_many_arguments)]
 fn new_ov_engine(
-    det_size: &str,
-    rec_size: &str,
+    resolved: &ResolvedEngineConfig,
     explicit_dir: Option<&std::path::Path>,
     model_dir: Option<&std::path::Path>,
     cache_root: &std::path::Path,
-    threads: usize,
-    det_threads: usize,
-    pool: usize,
-    det_max: i64,
-    det_box_thresh: f32,
-    det_thresh: f32,
-    det_unclip_ratio: f64,
-    det_max_candidates: usize,
-    text_score: f32,
-    det_use_dilation: bool,
-    det_min_side: Option<i64>,
-    rec_min_width: usize,
 ) -> Result<EngineParts, OcrError> {
     // Weights resolve local-first, then cache/download — same contract as
     // ONNX. Explicit `model_dir` beats `OV_IR_DIR` (constructor beats env),
     // which beats the `READRS_MODEL_DIR` fallback.
     let ir_dir = resolve_ir_dir(explicit_dir, model_dir);
-    let dict = match local_dict(ir_dir.as_deref(), rec_size)? {
+    let dict = match local_dict(ir_dir.as_deref(), &resolved.rec_size)? {
         Some(dict) => dict,
-        None => parse_dict(if rec_size == "tiny" {
+        None => parse_dict(if resolved.rec_size == "tiny" {
             TINY_DICT
         } else {
             BIG_DICT
         }),
     };
-    let (det_xml_asset, det_bin_asset) = ir_det_assets(det_size);
-    let (rec_xml_asset, rec_bin_asset) = ir_rec_assets(rec_size);
+    let (det_xml_asset, det_bin_asset) = ir_det_assets(&resolved.det_size);
+    let (rec_xml_asset, rec_bin_asset) = ir_rec_assets(&resolved.rec_size);
     let (det_xml, det_xml_bytes, det_xml_src) = ir_file_resolved(
         ir_dir.as_deref(),
-        det_size,
+        &resolved.det_size,
         "det.xml",
         det_xml_asset,
         cache_root,
     )?;
     let (det_bin, det_bin_bytes, det_bin_src) = ir_file_resolved(
         ir_dir.as_deref(),
-        det_size,
+        &resolved.det_size,
         "det.bin",
         det_bin_asset,
         cache_root,
     )?;
     let (rec_xml, rec_xml_bytes, rec_xml_src) = ir_file_resolved(
         ir_dir.as_deref(),
-        rec_size,
+        &resolved.rec_size,
         "rec.xml",
         rec_xml_asset,
         cache_root,
     )?;
     let (rec_bin, rec_bin_bytes, rec_bin_src) = ir_file_resolved(
         ir_dir.as_deref(),
-        rec_size,
+        &resolved.rec_size,
         "rec.bin",
         rec_bin_asset,
         cache_root,
@@ -559,32 +630,27 @@ fn new_ov_engine(
     let det_bin_path = det_bin.to_string_lossy();
     let rec_xml_path = rec_xml.to_string_lossy();
     let rec_bin_path = rec_bin.to_string_lossy();
-    let mut engine = BackendEngine::Ov(
+    let engine = BackendEngine::Ov(
         ov_backend::OvEngine::from_files(
-            det_size,
-            rec_size,
             (det_xml_path.as_ref(), det_xml_bytes.as_slice()),
             (det_bin_path.as_ref(), det_bin_bytes.as_slice()),
             (rec_xml_path.as_ref(), rec_xml_bytes.as_slice()),
             (rec_bin_path.as_ref(), rec_bin_bytes.as_slice()),
             dict,
-            threads,
-            det_threads,
-            det_box_thresh,
-            det_thresh,
-            det_unclip_ratio,
-            det_max_candidates,
-            text_score,
-            det_use_dilation,
-            pool,
-            det_max,
+            resolved,
         )
         .map_err(|e| OcrError::engine(format!("failed to init OV engine: {e}")))?,
     );
-    engine.set_input_limits(det_min_side, Some(rec_min_width));
     let dir_str = ir_dir.map(|d| d.to_string_lossy().into_owned());
     let cache_str = cache_root.to_string_lossy().into_owned();
-    Ok((engine, "ov", det_src, rec_src, dir_str, cache_str))
+    Ok(EngineParts {
+        engine,
+        backend: "ov",
+        det_source: det_src,
+        rec_source: rec_src,
+        model_dir: dir_str,
+        cache_dir: cache_str,
+    })
 }
 
 /// IR release asset names mirror the ONNX ones, with IR extensions. Published
@@ -681,7 +747,7 @@ fn combine_sources(a: &'static str, b: &'static str) -> &'static str {
 pub(crate) fn run_ocr_image(
     engine: &Mutex<BackendEngine>,
     img: ImageRgb,
-    opts: preprocess::PreOpts,
+    opts: preprocess::PreprocessOptions,
 ) -> Result<OcrOutput, String> {
     // Preprocessing may resize/rotate the image; `transform` maps detected boxes
     // back to the ORIGINAL image coordinates so returned bounds stay aligned.
@@ -690,6 +756,7 @@ pub(crate) fn run_ocr_image(
     let mut eng = lock_engine(engine)?;
     let res = eng.run(&img)?;
     drop(eng);
+    drop(img);
     Ok(finish_ocr(res, transform))
 }
 
@@ -698,7 +765,7 @@ pub(crate) fn run_ocr_image(
 pub(crate) fn run_ocr(
     engine: &Mutex<BackendEngine>,
     raw: RawInput,
-    opts: preprocess::PreOpts,
+    opts: preprocess::PreprocessOptions,
 ) -> Result<OcrOutput, String> {
     let dbg = debug_enabled();
     let t0 = std::time::Instant::now();
@@ -749,10 +816,12 @@ fn finish_ocr(res: Vec<ocr::OcrResult>, transform: preprocess::Transform) -> Ocr
 }
 
 /// Preprocess and run one already-decoded window, sharing recognition workers.
-fn run_batch_images(
+/// Callers own the windowing loop (one loop per input type); this runs exactly
+/// the window it is given.
+pub(crate) fn run_batch_images(
     engine: &Mutex<BackendEngine>,
     images: Vec<ImageRgb>,
-    opts: preprocess::PreOpts,
+    opts: preprocess::PreprocessOptions,
 ) -> Result<Vec<OcrOutput>, String> {
     use rayon::prelude::*;
     let workers = lock_engine(engine)?.workers();
@@ -763,7 +832,9 @@ fn run_batch_images(
             .collect()
     });
     let (imgs, transforms): (Vec<_>, Vec<_>) = prepared.into_iter().unzip();
-    let results = lock_engine(engine)?.run_many(&imgs)?;
+    // `run_many` owns the page buffers and drops each after cropping, so no
+    // full-page RGB stays resident through layout below.
+    let results = lock_engine(engine)?.run_many(imgs)?;
     Ok(workers.install(|| {
         results
             .into_par_iter()
@@ -773,62 +844,27 @@ fn run_batch_images(
     }))
 }
 
-/// Run already-decoded images in bounded windows, preserving order.
-pub(crate) fn run_ocr_batch_images(
-    engine: &Mutex<BackendEngine>,
-    images: Vec<ImageRgb>,
-    opts: preprocess::PreOpts,
-    batch_size: usize,
-) -> Result<Vec<OcrOutput>, String> {
-    if batch_size == 0 {
-        return Err("batch_size must be positive".to_string());
-    }
-    let mut output = Vec::with_capacity(images.len());
-    let mut iter = images.into_iter();
-    loop {
-        let chunk: Vec<ImageRgb> = iter.by_ref().take(batch_size).collect();
-        if chunk.is_empty() {
-            break;
-        }
-        output.extend(run_batch_images(engine, chunk, opts)?);
-    }
-    Ok(output)
-}
-
-/// Python wrapper: decode bounded windows in parallel, then share recognition
-/// work across pages. Array inputs skip decoding; bytes decode here without the
-/// GIL.
+/// Python wrapper for one batch window: decode this window's inputs in
+/// parallel (errors carry the zero-based global index `base_index + i`), then
+/// share recognition work across its pages. The binding owns the window loop
+/// so numpy copies stay bounded to one window; array inputs skip decoding and
+/// bytes decode here without the GIL.
 #[cfg(feature = "python")]
-pub(crate) fn run_ocr_batch(
+pub(crate) fn run_ocr_window(
     engine: &Mutex<BackendEngine>,
     raws: Vec<RawInput>,
-    opts: preprocess::PreOpts,
-    batch_size: usize,
+    opts: preprocess::PreprocessOptions,
+    base_index: usize,
 ) -> Result<Vec<OcrOutput>, String> {
     use rayon::prelude::*;
-    if batch_size == 0 {
-        return Err("batch_size must be positive".to_string());
-    }
     let workers = lock_engine(engine)?.workers();
-    let mut output = Vec::with_capacity(raws.len());
-    let mut iter = raws.into_iter();
-    loop {
-        let chunk: Vec<RawInput> = iter.by_ref().take(batch_size).collect();
-        if chunk.is_empty() {
-            break;
-        }
-        let imgs: Result<Vec<ImageRgb>, String> = workers.install(|| {
-            chunk
-                .into_par_iter()
-                .enumerate()
-                .map(|(i, raw)| {
-                    raw_to_image(raw).map_err(|e| format!("image {}: {e}", output.len() + i))
-                })
-                .collect()
-        });
-        output.extend(run_batch_images(engine, imgs?, opts)?);
-    }
-    Ok(output)
+    let imgs: Result<Vec<ImageRgb>, String> = workers.install(|| {
+        raws.into_par_iter()
+            .enumerate()
+            .map(|(i, raw)| raw_to_image(raw).map_err(|e| format!("image {}: {e}", base_index + i)))
+            .collect()
+    });
+    run_batch_images(engine, imgs?, opts)
 }
 
 /// Recognize already-decoded crops in order. Every read is returned.
@@ -886,13 +922,16 @@ pub(crate) fn run_det(
 }
 
 // ---- module-level convenience using a lazily-built default engine ----
+// The default engine is the same state type as every other engine
+// (`api::Engine`, built through `Engine::from_config`); the module functions
+// borrow its backend mutex for the shared run helpers.
 #[cfg(feature = "python")]
-static DEFAULT_ENGINE: OnceLock<Mutex<BackendEngine>> = OnceLock::new();
+static DEFAULT_ENGINE: OnceLock<crate::api::Engine> = OnceLock::new();
 #[cfg(feature = "python")]
 static DEFAULT_INIT: Mutex<()> = Mutex::new(());
 
 #[cfg(feature = "python")]
-pub(crate) fn default_engine() -> Result<&'static Mutex<BackendEngine>, OcrError> {
+pub(crate) fn default_engine() -> Result<&'static crate::api::Engine, OcrError> {
     if let Some(e) = DEFAULT_ENGINE.get() {
         return Ok(e);
     }
@@ -902,26 +941,36 @@ pub(crate) fn default_engine() -> Result<&'static Mutex<BackendEngine>, OcrError
     if let Some(e) = DEFAULT_ENGINE.get() {
         return Ok(e);
     }
-    let built = new_engine(
-        default_backend(),
-        "tiny",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )?;
-    Ok(DEFAULT_ENGINE.get_or_init(|| Mutex::new(built.0)))
+    let built = crate::api::Engine::from_config(EngineConfig::default())?;
+    Ok(DEFAULT_ENGINE.get_or_init(|| built))
+}
+
+/// Shared pool for module-level `prepare`: sized by the same CPU budget rule
+/// as `new_engine` (`OCR_THREADS`, else physical cores), so a
+/// preprocessing-only call respects the engine budget without resolving or
+/// downloading any models. `OcrEngine::prepare` keeps its engine-local pool.
+#[cfg(feature = "python")]
+static PREPARE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+#[cfg(feature = "python")]
+static PREPARE_INIT: Mutex<()> = Mutex::new(());
+
+#[cfg(feature = "python")]
+pub(crate) fn prepare_pool() -> Result<&'static rayon::ThreadPool, String> {
+    if let Some(pool) = PREPARE_POOL.get() {
+        return Ok(pool);
+    }
+    let _init = PREPARE_INIT.lock().map_err(|e| e.to_string())?;
+    if let Some(pool) = PREPARE_POOL.get() {
+        return Ok(pool);
+    }
+    let threads = env_usize_capped("OCR_THREADS", MAX_THREADS)
+        .unwrap_or_else(hardware::physical_cores)
+        .max(1);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(PREPARE_POOL.get_or_init(|| pool))
 }
 
 #[cfg(test)]
@@ -947,6 +996,76 @@ mod tests {
         assert_eq!(combine_sources("local", "cached"), "cached");
         assert_eq!(combine_sources("cached", "downloaded"), "downloaded");
         assert_eq!(combine_sources("downloaded", "local"), "downloaded");
+    }
+
+    #[test]
+    fn det_max_side_bounds_are_checked_before_any_weight_lookup() {
+        // Above the cap (including the old 2**40 hole) and below the floor
+        // both fail in validation, so no model resolution is reached.
+        for (value, needle) in [
+            (8193i64, "at most 8192"),
+            (1i64 << 40, "at most 8192"),
+            (16, "at least 32"),
+        ] {
+            let result = new_engine(EngineConfig {
+                backend: "ort".to_string(),
+                threads: Some(2),
+                det_max_side: Some(value),
+                ..EngineConfig::default()
+            });
+            let err = match result {
+                Err(e) => e,
+                Ok(_) => panic!("expected det_max_side={value} to be rejected"),
+            };
+            match err {
+                OcrError::InvalidArgument(message) => {
+                    assert!(message.contains(needle), "{message}");
+                    assert!(message.contains("det_max_side"), "{message}");
+                }
+                other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn validation_order_and_messages_are_unchanged() {
+        // Sizes first, then knob caps, then ranges, then the backend label:
+        // each case carries two faults and must report the earlier one.
+        let cases: Vec<(EngineConfig, &str)> = vec![
+            (
+                EngineConfig {
+                    model_size: "bogus".to_string(),
+                    threads: Some(0),
+                    ..EngineConfig::default()
+                },
+                "unknown model_size",
+            ),
+            (
+                EngineConfig {
+                    backend: "bogus".to_string(),
+                    threads: Some(2),
+                    det_thresh: Some(2.0),
+                    ..EngineConfig::default()
+                },
+                "det_thresh must be between 0.0 and 1.0",
+            ),
+            (
+                EngineConfig {
+                    threads: Some(2),
+                    det_max_side: Some(8193),
+                    det_thresh: Some(2.0),
+                    ..EngineConfig::default()
+                },
+                "det_max_side must be at most 8192",
+            ),
+        ];
+        for (config, needle) in cases {
+            let err = match new_engine(config) {
+                Err(e) => e,
+                Ok(_) => panic!("expected validation to fail with {needle}"),
+            };
+            assert!(err.to_string().contains(needle), "{err}");
+        }
     }
 
     #[test]
@@ -991,5 +1110,17 @@ mod tests {
         let err = lock_engine(&lock).unwrap_err();
         assert!(err.contains("poisoned by an earlier panic"), "{err}");
         assert!(err.contains("recreate the engine"), "{err}");
+    }
+
+    /// The module `prepare` pool takes the engine CPU budget (`OCR_THREADS`)
+    /// and is built once. Nothing else in the test binary inits it, so the
+    /// first call here observes the env value set above.
+    #[cfg(feature = "python")]
+    #[test]
+    fn prepare_pool_respects_the_ocr_threads_budget() {
+        std::env::set_var("OCR_THREADS", "2");
+        let pool = prepare_pool().unwrap();
+        assert_eq!(pool.current_num_threads(), 2);
+        std::env::remove_var("OCR_THREADS");
     }
 }

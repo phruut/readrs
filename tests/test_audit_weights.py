@@ -6,6 +6,7 @@ local model_dir failures name the path instead of falling back silently.
 """
 import functools
 import http.server
+import json
 import shutil
 import threading
 from pathlib import Path
@@ -19,6 +20,11 @@ requires_ort = pytest.mark.skipif(
     "ort" not in BACKENDS, reason="local ONNX weights are an ORT-only path"
 )
 MODELS = Path(__file__).resolve().parents[1] / "models" / "tiny"
+MODELS_TAG = json.loads(
+    (Path(__file__).resolve().parents[1] / "models" / "models.json").read_text(
+        encoding="utf-8"
+    )
+)["tag"]
 CAP = 160 * 1024 * 1024
 
 
@@ -160,7 +166,7 @@ def test_valid_tiny_asset_still_downloads(tmp_path, monkeypatch):
     """A tiny asset below the cap is still accepted and cached."""
     if not all((MODELS / name).is_file() for name in ("det.onnx", "rec.onnx")):
         pytest.skip("tiny ONNX weights are not checked out")
-    asset_root = tmp_path / "mirror" / "models-v1"
+    asset_root = tmp_path / "mirror" / MODELS_TAG
     asset_root.mkdir(parents=True)
     for local, asset in (
         ("det.onnx", "ppocrv6_tiny_det.onnx"),

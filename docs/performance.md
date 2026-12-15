@@ -380,7 +380,7 @@ The remaining sections describe the v1.0.2 optimizations and historical probes.
 | Total CPU budget | Available physical cores, bounded by process affinity |
 | Detector threads | Up to 8 within that budget |
 | Normal recognition pool | One worker per core up to 32; medium capped at 8; intra-op threads split within budget |
-| Sparse wide recognition | Up to four sessions with up to four threads each, used instead of the normal pool for a few long lines |
+| Sparse wide recognition | Up to four sessions with up to four threads each, used instead of the normal pool for a few long lines; built lazily on the first qualifying job, so engines that never see one pay no session memory for it |
 | Image processing | Engine-local Rayon pool within the same CPU budget |
 | Recognition batch cap | 1 crop; a supplied `rec_batch` is now an actual maximum |
 | Recognition minimum width | tiny: 64; small: 96; medium: 320 |
@@ -390,9 +390,13 @@ The remaining sections describe the v1.0.2 optimizations and historical probes.
 
 This table describes the ONNX Runtime backend. The OpenVINO backend differs:
 its recognition pool defaults to 2 workers instead of one per core, recognition
-batches are singletons, it compiles one static model per width bucket, and it
-caps recognition streams at `min(pool, 4)` (`OV_NUM_STREAMS`) instead of ORT's
-spinning session setup. See
+batches are singletons, it compiles one static model per active width bucket
+(only buckets at or above `rec_min_width`: tiny 11, small 10, medium 7 at
+defaults), and recognition streams default to `min(pool, 4)` via
+`OV_NUM_STREAMS` while the detector always uses one stream, instead of ORT's
+spinning session setup. The CPU plugin may select bfloat16 by default; see
+[install.md](install.md) for the measured bucket tradeoff and the optional
+`OV_CACHE_DIR` compile cache. See
 [api.md](api.md#parallelism).
 
 `engine.config` exposes the resolved settings. `threads` overrides detection of

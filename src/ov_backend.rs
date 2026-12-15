@@ -22,33 +22,42 @@
 //! Layout mirrors the ONNX layout: `{dir}/{size}/det.xml`, `det.bin`,
 //! `rec.xml`, `rec.bin`.
 //!
-//! Recognition uses one static-shape compile per width bucket (see
-//! `REC_BUCKETS`). Dynamic shapes cost OV its whole lead over ORT
-//! (benchmarked ~3% faster dynamic vs ~35% static on tiny crops), so every
-//! crop runs at its bucket width with zero padding on the right (trailing
-//! blanks under CTC).
+//! Recognition uses one static-shape compile per active width bucket (see
+//! `REC_BUCKETS`). Only buckets at or above the resolved `rec_min_width` are
+//! compiled, so the medium default (320) never pays for narrow buckets and
+//! `rec_min_width=320` restores the 320-floor set on any size. Dynamic
+//! shapes cost OV its whole lead over ORT (benchmarked ~3% faster dynamic
+//! vs ~35% static on tiny crops), so every crop runs at its bucket width
+//! with zero padding on the right (trailing blanks under CTC).
 //! Batches are always singletons (`rec_batch` is clamped to 1): batching
 //! would need a compile per (batch, width) combination.
+//! The CPU plugin may select bfloat16 compute by default on supporting
+//! hardware; that precision default (not bucket padding) is the main
+//! reason OV text/confidences can drift from the ORT FP32 path.
 
 use crate::cv;
 use crate::ocr::{
-    check_det_dims, check_det_planes, check_det_spatial, check_rec_batch, crop_boxes,
-    crop_geometry, ctc_decode, filter_results, plan_rec_batches, postprocess_det,
-    prepare_det_input, quad_to_box4, rec_width, resize_to_tensor, run_rec_jobs, split_page_results,
-    stack_pages, DetParams, ImageRgb, OcrResult, LIMIT_SIDE_LEN, MAX_SIDE_LIMIT, REC_H,
+    check_det_dims, check_det_planes, check_det_spatial, check_rec_batch, check_rec_rank,
+    crop_boxes, crop_geometry, ctc_decode, det_input_dims, fill_det_input, filter_results,
+    plan_rec_batches, postprocess_det, quad_to_box4, rec_width, resize_to_tensor, run_rec_jobs,
+    split_page_results, stack_pages, DetParams, ImageRgb, OcrResult, REC_H,
 };
 use openvino::{
     CompiledModel, Core, DeviceType, ElementType, InferRequest, PartialShape, Shape, Tensor,
 };
 use std::sync::Arc;
 
-/// Static rec width buckets. They cover the full `rec_width` range (floor 64
-/// .. `REC_MAX_W` 3200), but the smallest bucket is 320: short crops pad to
-/// 320 and run a wider tensor than the ORT path would use. CTC ignores the
-/// trailing blanks, so results are unchanged. Narrower buckets (64/96/128/192)
-/// are deliberately left out of 2.0; each adds a compiled model and startup
-/// memory. Revisit with measurements.
-pub const REC_BUCKETS: [usize; 7] = [320, 640, 960, 1280, 1600, 2240, 3200];
+/// Static rec width buckets, sorted ascending and covering the full
+/// `rec_width` range (floor 64 .. `REC_MAX_W` 3200). CTC ignores trailing
+/// blanks, so padding to the bucket width does not change text by itself;
+/// narrow buckets exist to avoid running short crops on a 320-wide tensor.
+/// The set is measured (Phase 6, `.research/phase6-ov-buckets.md`): 64/96/
+/// 128/192 cut short-crop work several-fold, while 256 and mid buckets
+/// (384/448/512/768) each bought only ~1-2 further points of document
+/// recognition time for another compiled model, so they stay out. Only the
+/// suffix at or above the resolved `rec_min_width` is compiled per engine;
+/// this table stays the global ceiling table for `rec_bucket` helpers.
+pub const REC_BUCKETS: [usize; 11] = [64, 96, 128, 192, 320, 640, 960, 1280, 1600, 2240, 3200];
 
 /// Bucket index for a recognition width (ceiling into `REC_BUCKETS`).
 pub fn rec_bucket_idx(w: usize) -> usize {
@@ -63,6 +72,26 @@ pub fn rec_bucket_idx(w: usize) -> usize {
 /// Bucket width for a recognition width.
 pub fn rec_bucket(w: usize) -> usize {
     REC_BUCKETS[rec_bucket_idx(w)]
+}
+
+/// Index of the first compiled bucket for a resolved `rec_min_width`: the
+/// first bucket `>= rec_min_width`. `rec_width` clamps every crop to at
+/// least `rec_min_width`, so no crop can select a bucket before this index
+/// and the active compiled set is always the suffix from here. A minimum
+/// above the widest bucket (rejected by engine validation) clamps to the
+/// last bucket so the engine still compiles something runnable.
+pub fn active_bucket_start(rec_min_width: usize) -> usize {
+    for (i, &b) in REC_BUCKETS.iter().enumerate() {
+        if b >= rec_min_width {
+            return i;
+        }
+    }
+    REC_BUCKETS.len() - 1
+}
+
+/// Number of buckets compiled for a resolved `rec_min_width`.
+pub fn active_bucket_count(rec_min_width: usize) -> usize {
+    REC_BUCKETS.len() - active_bucket_start(rec_min_width)
 }
 
 /// Loaded backend probe: OpenVINO runtime version string.
@@ -156,33 +185,56 @@ fn ensure_runtime_supported() -> Result<(), String> {
     Ok(())
 }
 
-fn new_core(threads: usize, streams: Option<usize>) -> Result<Core, String> {
+/// Validate one `OV_CACHE_DIR` value: empty means no cache; a path that
+/// exists as a file, or cannot be created, warns and disables the cache
+/// (same warn-and-fall-back rule as the other parsed env values) instead
+/// of failing engine construction. A usable path is created if missing
+/// so OpenVINO only has to write blobs into it.
+fn validate_ov_cache_dir(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(raw);
+    if path.exists() && !path.is_dir() {
+        eprintln!("[readrs] ignoring OV_CACHE_DIR={raw:?}: not a directory");
+        return None;
+    }
+    if let Err(e) = std::fs::create_dir_all(path) {
+        eprintln!("[readrs] ignoring OV_CACHE_DIR={raw:?}: cannot create directory ({e})");
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// Opt-in OpenVINO compile cache (`OV_CACHE_DIR`): `None` (unset or
+/// unusable) writes nothing to disk; `Some` is passed as the `CACHE_DIR`
+/// core property on both cores so warm starts reuse compiled blobs.
+fn ov_cache_dir() -> Option<String> {
+    let raw = std::env::var("OV_CACHE_DIR").ok()?;
+    validate_ov_cache_dir(&raw)
+}
+
+fn new_core(threads: usize, streams: usize, cache_dir: Option<&str>) -> Result<Core, String> {
     ensure_runtime_supported()?;
     let core = Core::new().map_err(|e| ov_err("Core::new", e))?;
     let mut props: Vec<(&str, String)> = vec![
         ("PERFORMANCE_HINT", "LATENCY".to_string()),
         ("INFERENCE_NUM_THREADS", threads.max(1).to_string()),
+        ("NUM_STREAMS", streams.max(1).to_string()),
     ];
-    // Per-model stream budget. AUTO gives every bucket compile its own full
-    // stream set, which oversubscribes badly with a worker pool (benchmarked:
-    // 7 models x AUTO streams at pool=12 tripled rec latency vs pool=2).
-    // Default is one stream per pool worker; OV_NUM_STREAMS overrides.
-    let streams = std::env::var("OV_NUM_STREAMS")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| streams.map(|s| s.max(1).to_string()));
-    if let Some(s) = streams {
-        props.push(("NUM_STREAMS", s));
+    if let Some(dir) = cache_dir {
+        props.push(("CACHE_DIR", dir.to_string()));
     }
     set_core_properties(&core, "CPU", &props).map_err(|e| ov_err("set CPU properties", e))?;
     Ok(core)
 }
 
 struct OvRecWorker {
-    /// One infer request per bucket; index parallels `REC_BUCKETS`.
+    /// One infer request per active bucket; index is the global bucket
+    /// index minus the engine's `first_active`. Each request's own input
+    /// tensor is filled in place per crop (see `rec_single_run`), so there
+    /// is no staging buffer to keep in sync.
     requests: Vec<InferRequest>,
-    /// Reused fp32 tensor staging (sized per job to its bucket).
-    input: Vec<f32>,
 }
 
 /// OpenVINO twin of `ocr::Engine`: same pipeline stages, thresholds, and
@@ -197,13 +249,16 @@ pub struct OvEngine {
     det_tensor: Option<Tensor>,
     det_tw: usize,
     det_th: usize,
-    det_input: Vec<f32>,
     rec: Vec<OvRecWorker>,
     // Compiled models own the weights and must outlive every request.
     // Declared AFTER the workers so drops run requests-first.
     _det_compiled: CompiledModel,
     _rec_compiled: Vec<CompiledModel>,
     pub workers: Arc<rayon::ThreadPool>,
+    /// Global `REC_BUCKETS` index of the first compiled bucket for this
+    /// engine's resolved `rec_min_width`; per-worker request index is the
+    /// global bucket index minus this offset.
+    first_active: usize,
     rec_min_width: usize,
     det_min_side: i64,
     det_threads: usize,
@@ -222,26 +277,17 @@ pub struct OvEngine {
 impl OvEngine {
     /// Build from IR files (`{xml,bin}` pairs converted offline from ONNX).
     /// `rec_batch` is always clamped to singleton batches (see module docs).
-    #[allow(clippy::too_many_arguments)]
     pub fn from_files(
-        det_model: &str,
-        rec_model: &str,
         det_xml: (&str, &[u8]),
         det_bin: (&str, &[u8]),
         rec_xml: (&str, &[u8]),
         rec_bin: (&str, &[u8]),
         char_dict: Vec<String>,
-        threads: usize,
-        det_threads: usize,
-        box_thresh: f32,
-        det_thresh: f32,
-        det_unclip_ratio: f64,
-        det_max_candidates: usize,
-        text_score: f32,
-        det_use_dilation: bool,
-        rec_pool: usize,
-        det_max_side: i64,
+        resolved: &crate::engine::ResolvedEngineConfig,
     ) -> Result<Self, String> {
+        let threads = resolved.threads;
+        let det_threads = resolved.det_threads;
+        let rec_pool = resolved.rec_pool;
         let pool = rec_pool.clamp(1, threads.max(1));
         let per = (threads / pool).max(1);
         let workers = Arc::new(
@@ -268,9 +314,12 @@ impl OvEngine {
             core.read_model_from_buffer(xml.1, Some(&weights))
                 .map_err(|e| ov_err(&ctx, e))
         };
+        // One optional compile cache for both cores (see `ov_cache_dir`).
+        let cache_dir = ov_cache_dir();
         // Detector: one dynamic compile (per-image shapes vary; benchmarked
-        // still far below ORT). Single request, so a single stream.
-        let mut core_det = new_core(det_threads.max(1), Some(1))?;
+        // still far below ORT). Single request, so exactly one stream;
+        // OV_NUM_STREAMS never reaches the detector core.
+        let mut core_det = new_core(det_threads.max(1), 1, cache_dir.as_deref())?;
         let det_ir = read_ir(
             &mut core_det,
             format!("read det IR {}", det_xml.0),
@@ -283,33 +332,47 @@ impl OvEngine {
         let det_request = det_compiled
             .create_infer_request()
             .map_err(|e| ov_err("det request", e))?;
-        // Recognizer: one static compile per bucket, then a request per
-        // (worker, bucket) so dynamic job claiming never blocks on shape.
-        // One stream per worker; the pool (not per-request threading) is the
-        // parallelism mechanism, mirroring the ORT backend's design.
-        let mut core_rec = new_core(per, Some(pool.min(4)))?;
-        let mut rec_compiled = Vec::with_capacity(REC_BUCKETS.len());
-        for &b in &REC_BUCKETS {
-            let mut ir = read_ir(
-                &mut core_rec,
-                format!("read rec IR {}", rec_xml.0),
-                rec_xml,
-                rec_bin,
-            )?;
-            ir.reshape_single_input(
-                &PartialShape::new_static(4, &[1, 3, REC_H as i64, b as i64])
-                    .map_err(|e| ov_err("bucket shape", e))?,
-            )
-            .map_err(|e| ov_err("reshape rec", e))?;
+        // Recognizer: one static compile per active bucket, then a request
+        // per (worker, bucket) so dynamic job claiming never blocks on
+        // shape. One stream per worker by default; the pool (not
+        // per-request threading) is the parallelism mechanism, mirroring
+        // the ORT backend's design. AUTO would give every bucket compile
+        // its own full stream set and oversubscribe badly, so the count is
+        // capped unless OV_NUM_STREAMS overrides it (invalid/zero values
+        // warn and fall back via `env_usize`).
+        let rec_streams = crate::engine::env_usize("OV_NUM_STREAMS")
+            .unwrap_or_else(|| pool.min(4))
+            .max(1);
+        let mut core_rec = new_core(per, rec_streams, cache_dir.as_deref())?;
+        // Parse the IR once; each active bucket reshapes the same model
+        // and compiles from it (compile does not consume the model). Only
+        // buckets at or above the resolved `rec_min_width` compile: crops
+        // clamp to that width, so narrower buckets are unreachable.
+        let first_active = active_bucket_start(resolved.rec_min_width);
+        let active_buckets = &REC_BUCKETS[first_active..];
+        let mut rec_ir = read_ir(
+            &mut core_rec,
+            format!("read rec IR {}", rec_xml.0),
+            rec_xml,
+            rec_bin,
+        )?;
+        let mut rec_compiled = Vec::with_capacity(active_buckets.len());
+        for &b in active_buckets {
+            rec_ir
+                .reshape_single_input(
+                    &PartialShape::new_static(4, &[1, 3, REC_H as i64, b as i64])
+                        .map_err(|e| ov_err("bucket shape", e))?,
+                )
+                .map_err(|e| ov_err("reshape rec", e))?;
             rec_compiled.push(
                 core_rec
-                    .compile_model(&ir, DeviceType::CPU)
+                    .compile_model(&rec_ir, DeviceType::CPU)
                     .map_err(|e| ov_err("compile rec", e))?,
             );
         }
         let mut rec = Vec::with_capacity(pool);
         for _ in 0..pool {
-            let mut requests = Vec::with_capacity(REC_BUCKETS.len());
+            let mut requests = Vec::with_capacity(active_buckets.len());
             for compiled in rec_compiled.iter_mut() {
                 requests.push(
                     compiled
@@ -317,10 +380,7 @@ impl OvEngine {
                         .map_err(|e| ov_err("rec request", e))?,
                 );
             }
-            rec.push(OvRecWorker {
-                requests,
-                input: Vec::new(),
-            });
+            rec.push(OvRecWorker { requests });
         }
         // CHARS = ["blank"] + dict + [" "]
         let mut chars = Vec::with_capacity(char_dict.len() + 2);
@@ -328,46 +388,31 @@ impl OvEngine {
         chars.extend(char_dict);
         chars.push(" ".to_string());
         Ok(OvEngine {
-            det_model: det_model.to_string(),
-            rec_model: rec_model.to_string(),
+            det_model: resolved.det_size.clone(),
+            rec_model: resolved.rec_size.clone(),
             det_request,
             det_tensor: None,
             det_tw: 0,
             det_th: 0,
-            det_input: Vec::new(),
             rec,
             _det_compiled: det_compiled,
             _rec_compiled: rec_compiled,
             workers,
-            // provisional; `new_engine` overwrites both via `set_input_limits`
-            // with the values it resolves and validates once
-            rec_min_width: 320,
-            det_min_side: LIMIT_SIDE_LEN,
+            first_active,
+            rec_min_width: resolved.rec_min_width,
+            det_min_side: resolved.det_min_side,
             det_threads,
             rec_threads: per,
             threads,
             chars,
-            box_thresh,
-            det_thresh,
-            det_unclip_ratio,
-            det_max_candidates,
-            text_score,
-            det_use_dilation,
-            det_max_side: if det_max_side <= 0 {
-                MAX_SIDE_LIMIT
-            } else {
-                det_max_side
-            },
+            box_thresh: resolved.det_params.box_thresh,
+            det_thresh: resolved.det_params.det_thresh,
+            det_unclip_ratio: resolved.det_params.det_unclip_ratio,
+            det_max_candidates: resolved.det_params.det_max_candidates,
+            text_score: resolved.text_score,
+            det_use_dilation: resolved.det_params.det_use_dilation,
+            det_max_side: resolved.det_max_side,
         })
-    }
-
-    pub fn set_input_limits(&mut self, det_min: Option<i64>, rec_min: Option<usize>) {
-        if let Some(v) = det_min {
-            self.det_min_side = v;
-        }
-        if let Some(v) = rec_min {
-            self.rec_min_width = v;
-        }
     }
 
     #[cfg_attr(not(feature = "python"), allow(dead_code))]
@@ -380,7 +425,9 @@ impl OvEngine {
             ("rec_threads", self.rec_threads),
             ("rayon_threads", self.workers.current_num_threads()),
             ("rec_batch", 1),
-            ("rec_buckets", REC_BUCKETS.len()),
+            // Active compiled bucket count for this engine (suffix of
+            // REC_BUCKETS at/above rec_min_width), not the table length.
+            ("rec_buckets", active_bucket_count(self.rec_min_width)),
             ("rec_min_width", self.rec_min_width),
             ("det_min_side", self.det_min_side as usize),
             ("det_max_side", self.det_max_side as usize),
@@ -419,12 +466,16 @@ impl OvEngine {
         })
     }
 
-    pub fn run_many(&mut self, images: &[ImageRgb]) -> Result<Vec<Vec<OcrResult>>, String> {
+    pub fn run_many(&mut self, images: Vec<ImageRgb>) -> Result<Vec<Vec<OcrResult>>, String> {
         let workers = Arc::clone(&self.workers);
         workers.install(|| {
-            let pages: Result<Vec<_>, String> =
-                images.iter().map(|img| self.detect_crops(img)).collect();
-            let (crops, boxes, counts) = stack_pages(pages?);
+            // Each page is dropped as soon as its crops exist, so full-page
+            // RGB buffers do not stay resident through shared recognition.
+            let mut pages = Vec::with_capacity(images.len());
+            for img in images {
+                pages.push(self.detect_crops(&img)?);
+            }
+            let (crops, boxes, counts) = stack_pages(pages);
             let recognized = self.recognize(&crops, &boxes)?;
             Ok(split_page_results(recognized, &counts))
         })
@@ -462,14 +513,10 @@ impl OvEngine {
     fn detect_boxes(&mut self, img: &ImageRgb) -> Result<Vec<[cv::Pt; 4]>, String> {
         let dbg = crate::engine::debug_enabled();
         let t0 = std::time::Instant::now();
-        let (rw, rh) = prepare_det_input(
-            img,
-            self.det_max_side,
-            self.det_min_side,
-            &mut self.det_input,
-        );
+        let (rw, rh) = det_input_dims(img, self.det_max_side, self.det_min_side);
         let tinf = std::time::Instant::now();
-        // (Re)create the tensor only when the shape changes; fill it in place.
+        // (Re)create the tensor only when the shape changes, then fill its
+        // slice directly: no second full-size staging buffer or copy.
         let shape_changed = self.det_tensor.is_none() || self.det_tw != rw || self.det_th != rh;
         if shape_changed {
             let shape =
@@ -480,10 +527,12 @@ impl OvEngine {
             self.det_th = rh;
         }
         let tensor = self.det_tensor.as_mut().expect("det tensor set above");
-        tensor
-            .get_data_mut::<f32>()
-            .map_err(|e| ov_err("det fill", e))?
-            .copy_from_slice(&self.det_input);
+        {
+            let data = tensor
+                .get_data_mut::<f32>()
+                .map_err(|e| ov_err("det fill", e))?;
+            fill_det_input(img, rw, rh, data);
+        }
         let params = DetParams {
             box_thresh: self.box_thresh,
             det_thresh: self.det_thresh,
@@ -549,10 +598,12 @@ impl OvEngine {
         let mut jobs: Vec<usize> = (0..batches.len()).collect();
         jobs.sort_by_key(|&i| std::cmp::Reverse(rec_widths[batches[i][0]]));
         let chars = &self.chars;
+        let first_active = self.first_active;
         let texts = run_rec_jobs(crops.len(), &mut self.rec, &batches, &jobs, |worker, bi| {
             debug_assert_eq!(batches[bi].len(), 1);
             let idx = batches[bi][0];
-            rec_single_run(worker, crops, idx, rec_widths[idx], chars).map(|r| vec![r])
+            rec_single_run(worker, crops, idx, rec_widths[idx], first_active, chars)
+                .map(|r| vec![r])
         })?;
         if dbg {
             eprintln!(
@@ -566,58 +617,56 @@ impl OvEngine {
 }
 
 /// Run one singleton recognition crop on a worker's bucket request and CTC-decode it.
+/// `w` already includes the engine's `rec_min_width` floor, so its global
+/// bucket index is never before `first_active`.
 fn rec_single_run(
     worker: &mut OvRecWorker,
     crops: &[ImageRgb],
     idx: usize,
     w: usize,
+    first_active: usize,
     chars: &[String],
 ) -> Result<(String, f32), String> {
     let dbg = crate::engine::debug_enabled();
     let tp = std::time::Instant::now();
     let bucket = rec_bucket(w);
-    let bi = rec_bucket_idx(w);
+    let bi = rec_bucket_idx(w) - first_active;
     let c = &crops[idx];
     // resized width mirrors the ORT runner (ceil ratio, clamped to the tensor
     // width); buckets cover the full range so `bucket >= w` always holds.
     let ratio = c.w as f64 / c.h as f64;
     let resized_w = ((REC_H as f64 * ratio).ceil() as usize).min(bucket).max(1);
-    let plane = REC_H * bucket;
-    worker.input.resize(3 * plane, 0.0);
-    let data = &mut worker.input;
-    resize_to_tensor(
-        c,
-        resized_w,
-        REC_H,
-        bucket,
-        data,
-        |v, _| (v as f32 / 255.0 - 0.5) / 0.5,
-        false,
-    );
+    // Fill the request's own input tensor in place: no per-crop tensor
+    // allocation, staging copy, or set_input step. `resize_to_tensor`
+    // rewrites every row and zeroes the padding tail on each call, so a
+    // reused request never leaks a previous crop's pixels or padding.
+    let req = &mut worker.requests[bi];
+    let mut tensor = req
+        .get_input_tensor()
+        .map_err(|e| ov_err("rec input tensor", e))?;
+    {
+        let data = tensor
+            .get_data_mut::<f32>()
+            .map_err(|e| ov_err("rec fill", e))?;
+        resize_to_tensor(
+            c,
+            resized_w,
+            REC_H,
+            bucket,
+            data,
+            |v, _| (v as f32 / 255.0 - 0.5) / 0.5,
+            false,
+        );
+    }
     let prep_s = tp.elapsed().as_secs_f64();
     let ti = std::time::Instant::now();
-    let shape =
-        Shape::new(&[1, 3, REC_H as i64, bucket as i64]).map_err(|e| ov_err("rec shape", e))?;
-    let mut tensor = Tensor::new(ElementType::F32, &shape).map_err(|e| ov_err("rec tensor", e))?;
-    tensor
-        .get_data_mut::<f32>()
-        .map_err(|e| ov_err("rec fill", e))?
-        .copy_from_slice(data);
-    let req = &mut worker.requests[bi];
-    req.set_input_tensor(&tensor)
-        .map_err(|e| ov_err("rec set_input", e))?;
     req.infer().map_err(|e| ov_err("rec infer", e))?;
     let out = req
         .get_output_tensor()
         .map_err(|e| ov_err("rec output", e))?;
     let dims = out.get_shape().map_err(|e| ov_err("rec out shape", e))?;
     let dims = dims.get_dimensions();
-    if dims.len() < 3 {
-        return Err(format!(
-            "recognizer output has {} dims, expected 3",
-            dims.len()
-        ));
-    }
+    check_rec_rank(dims)?;
     // OpenVINO compiles singleton batches only; a batch > 1 would be decoded
     // as the first plane by CTC.
     check_rec_batch(dims[0], 1)?;
@@ -641,14 +690,130 @@ mod tests {
 
     #[test]
     fn buckets_cover_full_rec_range() {
-        assert_eq!(rec_bucket(64), 320);
-        assert_eq!(rec_bucket(320), 320);
-        assert_eq!(rec_bucket(321), 640);
-        assert_eq!(rec_bucket(1261), 1280);
-        assert_eq!(rec_bucket(1280), 1280);
-        assert_eq!(rec_bucket(1281), 1600);
-        assert_eq!(rec_bucket(3200), 3200);
+        // Ceilings for the chosen set [64,96,128,192,320,640,...]:
+        // 256 is deliberately absent and ceilings to 320.
+        for (w, bucket) in [
+            (0usize, 64usize),
+            (64, 64),
+            (65, 96),
+            (96, 96),
+            (97, 128),
+            (128, 128),
+            (129, 192),
+            (192, 192),
+            (193, 320),
+            (256, 320),
+            (320, 320),
+            (321, 640),
+            (640, 640),
+            (641, 960),
+            (1261, 1280),
+            (1280, 1280),
+            (1281, 1600),
+            (3200, 3200),
+            (3201, 3200),
+            (99999, 3200),
+        ] {
+            assert_eq!(rec_bucket(w), bucket, "rec_bucket({w})");
+            assert_eq!(REC_BUCKETS[rec_bucket_idx(w)], bucket, "idx({w})");
+        }
         // widest bucket always fits the widest tensor the ORT path computes
         assert!(REC_BUCKETS.contains(&crate::ocr::REC_MAX_W));
+        assert!(REC_BUCKETS.windows(2).all(|p| p[0] < p[1]), "sorted");
+    }
+
+    #[test]
+    fn active_suffix_gates_by_rec_min_width() {
+        // Defaults: tiny 64 compiles all, small 96 never compiles 64,
+        // medium 320 compiles only the 320-floor suffix.
+        assert_eq!(active_bucket_start(64), 0);
+        assert_eq!(active_bucket_count(64), REC_BUCKETS.len());
+        assert_eq!(active_bucket_start(96), 1);
+        assert_eq!(active_bucket_count(96), REC_BUCKETS.len() - 1);
+        assert_eq!(active_bucket_start(320), 4);
+        assert_eq!(active_bucket_count(320), 7);
+        // Non-bucket floors start at the next bucket up; the 320 floor
+        // set is restored exactly by rec_min_width=320 on any size.
+        assert_eq!(active_bucket_start(65), 1);
+        assert_eq!(active_bucket_start(100), 2);
+        assert_eq!(active_bucket_start(193), 4);
+        assert_eq!(active_bucket_start(321), 5);
+        assert_eq!(active_bucket_start(3200), REC_BUCKETS.len() - 1);
+        assert_eq!(active_bucket_start(99999), REC_BUCKETS.len() - 1);
+        // Every width at/above the floor maps inside the active slice.
+        for floor in [64usize, 96, 320] {
+            let start = active_bucket_start(floor);
+            for w in [floor, 320, 321, 640, 3200] {
+                let gi = rec_bucket_idx(w.max(floor));
+                assert!(
+                    gi >= start,
+                    "floor {floor} width {w} idx {gi} before active {start}"
+                );
+                assert!(gi - start < active_bucket_count(floor));
+            }
+        }
+    }
+
+    #[test]
+    fn ov_cache_dir_validation_disables_bad_paths() {
+        assert_eq!(validate_ov_cache_dir(""), None);
+        let base =
+            std::env::temp_dir().join(format!("readrs-phase6-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let nested = base.join("nested/cache");
+        assert_eq!(
+            validate_ov_cache_dir(nested.to_str().unwrap()),
+            Some(nested.to_string_lossy().into_owned())
+        );
+        assert!(nested.is_dir(), "usable cache dir is created");
+        // A regular file is not a directory: warn-and-disable, no panic.
+        let file = base.join("afile");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(validate_ov_cache_dir(file.to_str().unwrap()), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn solid_crop(w: usize, h: usize, v: u8) -> ImageRgb {
+        ImageRgb {
+            w,
+            h,
+            data: vec![v; w * h * 3],
+        }
+    }
+
+    #[test]
+    fn reused_request_tensor_clears_padding_between_crops() {
+        // Recognition fills each bucket request's tensor in place and reuses
+        // it for the next crop (possibly a different width, possibly the
+        // next bucket's request). The fill must leave no trace of the
+        // previous crop: image area rewritten, padding tail zeroed.
+        let norm = |v: u8, _: usize| (v as f32 / 255.0 - 0.5) / 0.5;
+        let wide = solid_crop(200, REC_H, 255); // resized_w = 200 in bucket 320
+        let narrow = solid_crop(40, REC_H, 0); // resized_w = 40 in bucket 320
+
+        let mut reused = vec![123.0f32; 3 * REC_H * 320];
+        resize_to_tensor(&wide, 200, REC_H, 320, &mut reused, norm, false);
+        resize_to_tensor(&narrow, 40, REC_H, 320, &mut reused, norm, false);
+        let mut fresh = vec![123.0f32; 3 * REC_H * 320];
+        resize_to_tensor(&narrow, 40, REC_H, 320, &mut fresh, norm, false);
+        assert_eq!(reused, fresh, "previous crop leaked into reused tensor");
+
+        // Same check across a bucket switch: fill the 640-wide tensor after
+        // a full-width 320 crop; result must equal a fresh fill.
+        let full = solid_crop(320, REC_H, 255);
+        let mut reused640 = vec![123.0f32; 3 * REC_H * 640];
+        resize_to_tensor(
+            &full,
+            320,
+            REC_H,
+            320,
+            &mut reused640[..3 * REC_H * 320],
+            norm,
+            false,
+        );
+        resize_to_tensor(&narrow, 40, REC_H, 640, &mut reused640, norm, false);
+        let mut fresh640 = vec![123.0f32; 3 * REC_H * 640];
+        resize_to_tensor(&narrow, 40, REC_H, 640, &mut fresh640, norm, false);
+        assert_eq!(reused640, fresh640, "bucket switch leaked stale pixels");
     }
 }

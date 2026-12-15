@@ -1,9 +1,12 @@
 name: CI
 
-# Branch pushes are a cheap smoke gate: `tests`, `lint` and `version-check` run.
-# The full wheel matrix is gated on PRs, manual dispatch, and tag pushes (see
-# the `if` on the platform jobs). Path filters are not evaluated for tag
-# pushes, so releases always build everything; docs-only pushes run nothing.
+# Branch pushes are a cheap smoke gate: only `tests`, `lint` and
+# `version-check` run. The full wheel matrix, `rust-only` and
+# `model-assets-check` are gated on PRs (wheel matrix only), manual dispatch,
+# and tag pushes (see the `if` on those jobs). There is no schedule trigger:
+# no automatic scheduled runs happen, to protect the Actions budget.
+# Path filters are not evaluated for tag pushes, so releases always build
+# everything; docs-only pushes run nothing.
 on:
   push:
     branches: [main, master]
@@ -18,12 +21,6 @@ on:
       - "docs/**"
       - ".research/**"
   workflow_dispatch:
-  schedule:
-    # Weekly verification of the published model-weight assets (C11/C31).
-    # The tag-only download checks prove names resolve; this job re-hashes the
-    # live assets against the manifest so a bad upload or stale pin is caught
-    # without waiting for a release tag.
-    - cron: "17 6 * * 1"
 
 # Serialize runs that share a ref so duplicate tag pushes don't race the
 # release upload.
@@ -112,12 +109,15 @@ jobs:
       - run: python -m pip install "ruff==0.16.3"
       - run: ruff check tests benchmarks python scripts
 
+  # Tag pushes and manual dispatch only (never branch pushes or PRs, to
+  # protect the Actions budget; branch pushes run only the smoke gate above).
   # Proves the crate is a real Rust library with no Python requirement:
   # build, test, clippy, docs, package contents, publish dry-run, dependency
   # tree, and an example binary with no libpython. The Python wheel jobs below
   # cover the bindings.
   rust-only:
     name: Rust library
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -204,6 +204,7 @@ jobs:
           READRS_MODEL_DIR: ${{ github.workspace }}/models
         run: |
           python -m pip install pytest pillow numpy dist/*.whl
+          python scripts/check_wheel_licenses.py dist/*.whl
           if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
@@ -303,6 +304,7 @@ jobs:
           python -m pip install dist/*.whl
           echo "--- vendored runtime proof (fatal if incomplete) ---"
           python scripts/check_wheel_runtime.py dist/*.whl
+          python scripts/check_wheel_licenses.py dist/*.whl
           python -c "import readrs; assert readrs.__backends__ == ['ov'], readrs.__backends__; print('backends OK:', readrs.__backends__, readrs.__runtime_build__)"
           if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
@@ -375,6 +377,7 @@ jobs:
           READRS_MODEL_DIR: ${{ github.workspace }}/models
         run: |
           python -m pip install pytest pillow numpy dist/*.whl
+          python scripts/check_wheel_licenses.py dist/*.whl
           if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
@@ -452,6 +455,7 @@ jobs:
           python -m pip install dist/*.whl
           echo "--- vendored runtime proof (fatal if incomplete) ---"
           python scripts/check_wheel_runtime.py dist/*.whl
+          python scripts/check_wheel_licenses.py dist/*.whl
           python -c "import readrs; assert readrs.__backends__ == ['ov'], readrs.__backends__; print('backends OK:', readrs.__backends__, readrs.__runtime_build__)"
           if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
@@ -495,6 +499,7 @@ jobs:
           READRS_MODEL_DIR: ${{ github.workspace }}/models
         run: |
           python -m pip install pytest pillow numpy dist/*.whl
+          python scripts/check_wheel_licenses.py dist/*.whl
           if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
             python -c "from pathlib import Path; print('::error::' + Path('wheel-tests.log').read_text().replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))"
@@ -576,6 +581,7 @@ jobs:
           python -m pip install dist/*.whl
           echo "--- vendored runtime proof (fatal if incomplete) ---"
           python scripts/check_wheel_runtime.py dist/*.whl
+          python scripts/check_wheel_licenses.py dist/*.whl
           python -c "import readrs; assert readrs.__backends__ == ['ov'], readrs.__backends__; print('backends OK:', readrs.__backends__, readrs.__runtime_build__)"
           if ! python -m pytest tests -q -m "not slow" > wheel-tests.log 2>&1; then
             cat wheel-tests.log
@@ -626,6 +632,19 @@ jobs:
         with:
           command: sdist
           args: --out dist
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+      - name: Verify sdist notices and absence of model weights
+        shell: bash
+        run: |
+          python scripts/check_wheel_licenses.py dist/*.tar.gz
+          if tar -tzf dist/*.tar.gz | grep -Eq '\.(onnx|xml|bin)$'; then
+            echo "::error::sdist contains model weights (.onnx/.xml/.bin)"
+            tar -tzf dist/*.tar.gz | grep -E '\.(onnx|xml|bin)$'
+            exit 1
+          fi
+          echo "sdist weight check OK: no .onnx/.xml/.bin members"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-sdist
@@ -788,24 +807,27 @@ jobs:
           READRS_MODEL_DIR: ${{ github.workspace }}/models
         run: |
           python -m pip install pytest pillow numpy dist/*.whl
-          python -c "
+          expected_version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "expected readrs version (from Cargo.toml): $expected_version"
+          EXPECTED_VERSION="$expected_version" python -c "
+          import os
           import readrs
-          assert readrs.__version__ == '2.0.1', readrs.__version__
+          assert readrs.__version__ == os.environ['EXPECTED_VERSION'], (readrs.__version__, os.environ['EXPECTED_VERSION'])
           data = open('tests/fixtures/document.png', 'rb').read()
           r = readrs.OcrEngine(model_size='tiny', threads=2).ocr(data)
           assert r['text'] and r['bounds'], r
           print('python 3.8 OK:', readrs.__version__, len(r['bounds']), 'boxes')
           "
 
-  # Scheduled asset verification (C11/C31): the two download checks above stay
-  # tag-only, but a broken published asset must be caught without waiting for a
-  # tag. The script is added by the model-manifest task; this job pins the
-  # invocation so the schedule and the manifest cannot drift apart.
+  # Asset verification on tag pushes and manual dispatch only (there is no
+  # schedule trigger, to protect the Actions budget): re-hash the published
+  # model assets against the manifest so a bad upload or stale pin is caught.
+  # The two download checks above stay tag-only and cover the runtime path.
   model-assets-check:
     name: Verify published model assets
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -823,21 +845,29 @@ jobs:
   # Tag-only: attach the prebuilt wheels (+ sdist) to the GitHub release so
   # consumers can install without Rust/MSVC, e.g.
   #   uv pip install https://github.com/phruut/readrs/releases/download/v2.0.0/<wheel-file>
-  # Gated on both download checks so the wheels only publish once they and the
-  # pinned model-weights release are validated. Version releases carry wheels
-  # only; weights live in the separate Models release.
+  # Gated on both download checks and the python38 floor job so the wheels
+  # only publish once they and the pinned model-weights release are validated.
+  # Version releases carry wheels only; weights live in the separate Models release.
   release:
     name: Attach wheels to release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [version-check, lint, rust-only, lint-ov, tests, linux, windows, macos, sdist, download-check, linux-ov, windows-ov, macos-ov, ov-download-check]
+    needs: [version-check, lint, rust-only, lint-ov, tests, linux, windows, macos, sdist, download-check, linux-ov, windows-ov, macos-ov, ov-download-check, python38]
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: dist
           merge-multiple: true
+      - name: Verify license notices in release artifacts
+        shell: bash
+        run: python scripts/check_wheel_licenses.py dist/*.whl dist/*.tar.gz
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           files: dist/*

@@ -79,7 +79,7 @@ def _serve(directory):
 
 
 def _mirror(tmp_path):
-    root = tmp_path / "mirror" / "models-v1"
+    root = tmp_path / "mirror" / MANIFEST["tag"]
     root.mkdir(parents=True)
     for local, asset in ASSETS.items():
         shutil.copy(Path(IR_DIR) / "tiny" / local, root / asset)

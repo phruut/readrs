@@ -203,6 +203,18 @@ def test_array_error_strings_and_chunk_indices():
     assert e.ocr(_bytes())["bounds"]  # errors must not poison the engine
 
 
+def test_batch_extraction_error_index_is_global_across_windows():
+    """Windowed extraction keeps zero-based global indices: a bad array in
+    the second window is reported by its global position, not window-local."""
+    e = eng()
+    bad = _rgb().astype(np.float32)
+    with pytest.raises(ValueError, match="image 2"):
+        e.ocr_batch([_bytes(), _bytes(), bad], batch_size=2)
+    with pytest.raises(ValueError, match="image 2"):
+        readrs.ocr_batch([_bytes(), _bytes(), bad], batch_size=2)
+    assert e.ocr(_bytes())["bounds"]  # errors must not poison the engine
+
+
 def test_bytes_only_without_numpy():
     """Bytes inputs must work on a bare install with no numpy.
 

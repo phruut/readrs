@@ -1,11 +1,11 @@
 //! Python bindings: the `OcrEngine` class and module-level functions.
 
 use crate::engine::{
-    default_backend, default_engine, lock_engine, new_engine, run_det, run_ocr, run_ocr_batch,
-    run_rec, BackendEngine, MAX_REC_BATCH, MAX_THREADS,
+    default_backend, default_engine, lock_engine, prepare_pool, run_det, run_ocr, run_ocr_window,
+    run_rec, BackendEngine, EngineConfig, MAX_REC_BATCH, MAX_THREADS,
 };
 use crate::input::{
-    extract_input, image_to_pyarray, parse_colorspace, prepare_raw, Prepared, RawInput,
+    extract_input, image_to_pyarray, parse_colorspace, prepare_raw, ColorSpace, Prepared, RawInput,
 };
 use crate::output::OcrOutput;
 #[cfg(feature = "openvino-backend")]
@@ -27,6 +27,77 @@ fn opt_usize(name: &str, value: Option<i64>) -> PyResult<Option<usize>> {
         ))),
         Some(v) => Ok(Some(v as usize)),
         None => Ok(None),
+    }
+}
+
+/// `batch_size` is parsed signed at the boundary so a negative value raises
+/// the documented `ValueError` (not pyo3's `OverflowError` from a `usize`
+/// conversion), matching `docs/api.md`. Zero keeps its existing message.
+fn parse_batch_size(value: i64) -> PyResult<usize> {
+    if value <= 0 {
+        Err(PyValueError::new_err("batch_size must be positive"))
+    } else {
+        Ok(value as usize)
+    }
+}
+
+fn colorspace_arg(value: &str) -> PyResult<ColorSpace> {
+    parse_colorspace(value).map_err(PyValueError::new_err)
+}
+
+fn pre_opts(
+    resize: bool,
+    denoise: bool,
+    deskew: bool,
+    binarize: bool,
+) -> preprocess::PreprocessOptions {
+    preprocess::PreprocessOptions {
+        resize,
+        denoise,
+        deskew,
+        binarize,
+    }
+}
+
+fn extract_one(obj: &Bound<'_, PyAny>, cs: ColorSpace, auto_orient: bool) -> PyResult<RawInput> {
+    extract_input(obj, cs, auto_orient).map_err(PyValueError::new_err)
+}
+
+/// Batch/crop extraction: errors name the zero-based global input index.
+fn extract_indexed(
+    obj: &Bound<'_, PyAny>,
+    label: &str,
+    index: usize,
+    cs: ColorSpace,
+    auto_orient: bool,
+) -> PyResult<RawInput> {
+    extract_input(obj, cs, auto_orient)
+        .map_err(|e| PyValueError::new_err(format!("{label} {index}: {e}")))
+}
+
+/// Run Rust work without the GIL; engine/runtime failures map to
+/// `RuntimeError` (extraction/argument failures stay `ValueError` at their
+/// own call sites, before any GIL release).
+fn run_released<T: Send>(
+    py: Python<'_>,
+    work: impl FnOnce() -> Result<T, String> + Send,
+) -> PyResult<T> {
+    py.allow_threads(work).map_err(PyRuntimeError::new_err)
+}
+
+fn decode_base64(py: Python<'_>, value: &str) -> PyResult<Vec<u8>> {
+    py.allow_threads(|| base64::engine::general_purpose::STANDARD.decode(value.as_bytes()))
+        .map_err(|e| PyValueError::new_err(format!("invalid base64: {e}")))
+}
+
+fn prepared_to_py<'py>(py: Python<'py>, out: Prepared) -> PyResult<Bound<'py, PyAny>> {
+    match out {
+        Prepared::Bytes(bytes) => Ok(PyBytes::new(py, &bytes).into_any()),
+        Prepared::PythonBytes(bytes) => Ok(bytes
+            .into_pyobject(py)
+            .expect("PyBackedBytes conversion is infallible")
+            .into_any()),
+        Prepared::Pixels(img) => Ok(image_to_pyarray(py, img)?.into_any()),
     }
 }
 
@@ -58,17 +129,60 @@ fn build_dict<'py>(py: Python<'py>, raw: OcrOutput) -> PyResult<Bound<'py, PyDic
     Ok(out)
 }
 
+/// Shared `ocr_batch` path for the engine method and the module function.
+/// Windows the input at `batch_size`: each window's inputs are extracted
+/// (numpy copies stay bounded to one window instead of the whole list), then
+/// the GIL is released for decode/preprocess/inference on that window, so
+/// other Python threads are never blocked for the whole list. The engine is
+/// resolved lazily after the first window extracts, so invalid input and the
+/// empty list never build (or download for) the default engine. Global
+/// zero-based error indices are preserved across windows.
+fn ocr_batch_shared<'py, 'e>(
+    py: Python<'py>,
+    images: &[Bound<'py, PyAny>],
+    batch_size: usize,
+    opts: preprocess::PreprocessOptions,
+    cs: ColorSpace,
+    auto_orient: bool,
+    get_engine: impl FnOnce() -> PyResult<&'e Mutex<BackendEngine>>,
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let mut out = Vec::with_capacity(images.len());
+    let mut get_engine = Some(get_engine);
+    let mut engine: Option<&'e Mutex<BackendEngine>> = None;
+    for (window_no, window) in images.chunks(batch_size).enumerate() {
+        let base = window_no * batch_size;
+        let raws: Vec<RawInput> = window
+            .iter()
+            .enumerate()
+            .map(|(i, obj)| extract_indexed(obj, "image", base + i, cs, auto_orient))
+            .collect::<PyResult<_>>()?;
+        let engine = match engine {
+            Some(engine) => engine,
+            None => {
+                let resolved = get_engine.take().expect("engine resolved once")()?;
+                engine = Some(resolved);
+                resolved
+            }
+        };
+        let results = run_released(py, || run_ocr_window(engine, raws, opts, base))?;
+        out.extend(
+            results
+                .into_iter()
+                .map(|r| build_dict(py, r))
+                .collect::<PyResult<Vec<_>>>()?,
+        );
+    }
+    Ok(out)
+}
+
 /// A reusable OCR engine holding the loaded inference sessions. Construct once
 /// and reuse across images. Thread-safe: calls are serialized internally and
 /// the GIL is released during inference.
 #[pyclass]
 pub(crate) struct OcrEngine {
-    inner: Mutex<BackendEngine>,
-    backend: &'static str,
-    det_source: &'static str,
-    rec_source: &'static str,
-    model_dir: Option<String>,
-    cache_dir: String,
+    /// The one engine state type, shared with the Rust API and the default
+    /// engine; backend/provenance for `config` live on it.
+    engine: crate::api::Engine,
 }
 
 #[pymethods]
@@ -145,41 +259,27 @@ impl OcrEngine {
             Some(name) => name,
             None => default_backend(),
         };
-        let size = model_size.to_string();
-        let det_size = det_model_size.map(str::to_string);
-        let rec_size = rec_model_size.map(str::to_string);
-        let dir = model_dir.map(std::path::PathBuf::from);
-        let cache = cache_dir.map(std::path::PathBuf::from);
-        let (engine, backend, det_source, rec_source, resolved_dir, resolved_cache) = py
-            .allow_threads(|| {
-                new_engine(
-                    backend,
-                    &size,
-                    det_size.as_deref(),
-                    rec_size.as_deref(),
-                    dir.as_deref(),
-                    cache.as_deref(),
-                    threads,
-                    rec_batch,
-                    det_max_side,
-                    det_min_side,
-                    rec_min_width,
-                    det_thresh,
-                    det_box_thresh,
-                    det_unclip_ratio,
-                    det_max_candidates,
-                    text_score,
-                    det_use_dilation,
-                )
-            })?;
-        Ok(Self {
-            inner: Mutex::new(engine),
-            backend,
-            det_source,
-            rec_source,
-            model_dir: resolved_dir,
-            cache_dir: resolved_cache,
-        })
+        let config = EngineConfig {
+            backend: backend.to_string(),
+            model_size: model_size.to_string(),
+            det_model_size: det_model_size.map(str::to_string),
+            rec_model_size: rec_model_size.map(str::to_string),
+            model_dir: model_dir.map(std::path::PathBuf::from),
+            cache_dir: cache_dir.map(std::path::PathBuf::from),
+            threads,
+            rec_batch,
+            det_max_side,
+            det_min_side,
+            rec_min_width,
+            det_thresh,
+            det_box_thresh,
+            det_unclip_ratio,
+            det_max_candidates,
+            text_score,
+            det_use_dilation,
+        };
+        let engine = py.allow_threads(|| crate::api::Engine::from_config(config))?;
+        Ok(Self { engine })
     }
 
     /// OCR several images (encoded bytes or uint8 numpy arrays), preserving
@@ -191,7 +291,7 @@ impl OcrEngine {
         &self,
         py: Python<'py>,
         images: Vec<Bound<'py, PyAny>>,
-        batch_size: usize,
+        batch_size: i64,
         resize: bool,
         denoise: bool,
         deskew: bool,
@@ -199,28 +299,18 @@ impl OcrEngine {
         colorspace: &str,
         auto_orient: bool,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        if batch_size == 0 {
-            return Err(PyValueError::new_err("batch_size must be positive"));
-        }
-        let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
-        let opts = preprocess::PreOpts {
-            resize,
-            denoise,
-            deskew,
-            binarize,
-        };
-        let raws: Vec<RawInput> = images
-            .iter()
-            .enumerate()
-            .map(|(i, obj)| {
-                extract_input(obj, cs, auto_orient)
-                    .map_err(|e| PyValueError::new_err(format!("image {i}: {e}")))
-            })
-            .collect::<PyResult<_>>()?;
-        let raw = py
-            .allow_threads(|| run_ocr_batch(&self.inner, raws, opts, batch_size))
-            .map_err(PyRuntimeError::new_err)?;
-        raw.into_iter().map(|r| build_dict(py, r)).collect()
+        // batch_size is validated before colorspace (existing contract).
+        let batch_size = parse_batch_size(batch_size)?;
+        let cs = colorspace_arg(colorspace)?;
+        ocr_batch_shared(
+            py,
+            &images,
+            batch_size,
+            pre_opts(resize, denoise, deskew, binarize),
+            cs,
+            auto_orient,
+            || Ok(&self.engine.inner),
+        )
     }
 
     /// Read pre-cropped line images (encoded bytes or uint8 numpy arrays);
@@ -235,18 +325,13 @@ impl OcrEngine {
         colorspace: &str,
         auto_orient: bool,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
+        let cs = colorspace_arg(colorspace)?;
         let raws: Vec<RawInput> = crops
             .iter()
             .enumerate()
-            .map(|(i, obj)| {
-                extract_input(obj, cs, auto_orient)
-                    .map_err(|e| PyValueError::new_err(format!("crop {i}: {e}")))
-            })
+            .map(|(i, obj)| extract_indexed(obj, "crop", i, cs, auto_orient))
             .collect::<PyResult<_>>()?;
-        let out = py
-            .allow_threads(|| run_rec(&self.inner, raws))
-            .map_err(PyRuntimeError::new_err)?;
+        let out = run_released(py, || run_rec(&self.engine.inner, raws))?;
         out.into_iter()
             .map(|read| {
                 let d = PyDict::new(py);
@@ -268,11 +353,9 @@ impl OcrEngine {
         colorspace: &str,
         auto_orient: bool,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
-        let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
-        let boxes = py
-            .allow_threads(|| run_det(&self.inner, raw))
-            .map_err(PyRuntimeError::new_err)?;
+        let cs = colorspace_arg(colorspace)?;
+        let raw = extract_one(image, cs, auto_orient)?;
+        let boxes = run_released(py, || run_det(&self.engine.inner, raw))?;
         boxes
             .into_iter()
             .map(|b| {
@@ -287,26 +370,25 @@ impl OcrEngine {
     /// Resolved CPU and input-shape settings for diagnostics and reproducibility.
     #[getter]
     fn config<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let (settings, det_settings, models) = py
-            .allow_threads(|| {
-                lock_engine(&self.inner).map(|e| (e.settings(), e.det_settings(), e.model_names()))
-            })
-            .map_err(PyRuntimeError::new_err)?;
+        let (settings, det_settings, models) = run_released(py, || {
+            lock_engine(&self.engine.inner)
+                .map(|e| (e.settings(), e.det_settings(), e.model_names()))
+        })?;
         let out = PyDict::new(py);
         for (key, value) in models {
             out.set_item(key, value)?;
         }
-        out.set_item("backend", self.backend)?;
+        out.set_item("backend", self.engine.backend)?;
         out.set_item("max_threads", MAX_THREADS)?;
         out.set_item("max_rec_batch", MAX_REC_BATCH)?;
         #[cfg(feature = "openvino-backend")]
-        if self.backend == "ov" {
+        if self.engine.backend == "ov" {
             out.set_item("ov_runtime", ov_backend::runtime_version())?;
         }
-        out.set_item("det_source", self.det_source)?;
-        out.set_item("rec_source", self.rec_source)?;
-        out.set_item("model_dir", self.model_dir.clone())?;
-        out.set_item("cache_dir", self.cache_dir.clone())?;
+        out.set_item("det_source", self.engine.det_source)?;
+        out.set_item("rec_source", self.engine.rec_source)?;
+        out.set_item("model_dir", self.engine.model_dir.clone())?;
+        out.set_item("cache_dir", self.engine.cache_dir.clone())?;
         for (key, value) in settings {
             out.set_item(key, value)?;
         }
@@ -340,17 +422,10 @@ impl OcrEngine {
         colorspace: &str,
         auto_orient: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
-        let opts = preprocess::PreOpts {
-            resize,
-            denoise,
-            deskew,
-            binarize,
-        };
-        let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
-        let out = py
-            .allow_threads(|| run_ocr(&self.inner, raw, opts))
-            .map_err(PyRuntimeError::new_err)?;
+        let cs = colorspace_arg(colorspace)?;
+        let opts = pre_opts(resize, denoise, deskew, binarize);
+        let raw = extract_one(image, cs, auto_orient)?;
+        let out = run_released(py, || run_ocr(&self.engine.inner, raw, opts))?;
         build_dict(py, out)
     }
 
@@ -368,21 +443,10 @@ impl OcrEngine {
         binarize: bool,
         auto_orient: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let bytes = py
-            .allow_threads(|| {
-                base64::engine::general_purpose::STANDARD.decode(image_base64.as_bytes())
-            })
-            .map_err(|e| PyValueError::new_err(format!("invalid base64: {e}")))?;
-        let opts = preprocess::PreOpts {
-            resize,
-            denoise,
-            deskew,
-            binarize,
-        };
+        let bytes = decode_base64(py, image_base64)?;
+        let opts = pre_opts(resize, denoise, deskew, binarize);
         let raw = RawInput::Owned(bytes, auto_orient);
-        let out = py
-            .allow_threads(|| run_ocr(&self.inner, raw, opts))
-            .map_err(PyRuntimeError::new_err)?;
+        let out = run_released(py, || run_ocr(&self.engine.inner, raw, opts))?;
         build_dict(py, out)
     }
 
@@ -409,24 +473,16 @@ impl OcrEngine {
         return_array: bool,
         auto_orient: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
-        let opts = preprocess::PreOpts {
-            resize,
-            denoise,
-            deskew,
-            binarize,
-        };
-        let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
-        let out = py
-            .allow_threads(|| {
-                let workers = lock_engine(&self.inner)?.workers();
-                workers.install(|| prepare_raw(raw, opts, return_array))
-            })
-            .map_err(PyRuntimeError::new_err)?;
-        match out {
-            Prepared::Bytes(bytes) => Ok(PyBytes::new(py, &bytes).into_any()),
-            Prepared::Pixels(img) => Ok(image_to_pyarray(py, img)?.into_any()),
-        }
+        let cs = colorspace_arg(colorspace)?;
+        let opts = pre_opts(resize, denoise, deskew, binarize);
+        let raw = extract_one(image, cs, auto_orient)?;
+        // The engine-local pool stays under the engine lock (acquired without
+        // the GIL) so this call never blocks Python threads on a running OCR.
+        let out = run_released(py, || {
+            let workers = lock_engine(&self.engine.inner)?.workers();
+            workers.install(|| prepare_raw(raw, opts, return_array))
+        })?;
+        prepared_to_py(py, out)
     }
 }
 
@@ -438,7 +494,7 @@ impl OcrEngine {
 pub(crate) fn py_ocr_batch<'py>(
     py: Python<'py>,
     images: Vec<Bound<'py, PyAny>>,
-    batch_size: usize,
+    batch_size: i64,
     resize: bool,
     denoise: bool,
     deskew: bool,
@@ -446,34 +502,24 @@ pub(crate) fn py_ocr_batch<'py>(
     colorspace: &str,
     auto_orient: bool,
 ) -> PyResult<Vec<Bound<'py, PyDict>>> {
-    if batch_size == 0 {
-        return Err(PyValueError::new_err("batch_size must be positive"));
-    }
     // Validate options even when there are no images, matching the engine
-    // method's contract (an invalid colorspace must never be silently accepted).
-    let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
-    if images.is_empty() {
-        return Ok(Vec::new());
-    }
-    let opts = preprocess::PreOpts {
-        resize,
-        denoise,
-        deskew,
-        binarize,
-    };
-    let raws: Vec<RawInput> = images
-        .iter()
-        .enumerate()
-        .map(|(i, obj)| {
-            extract_input(obj, cs, auto_orient)
-                .map_err(|e| PyValueError::new_err(format!("image {i}: {e}")))
-        })
-        .collect::<PyResult<_>>()?;
-    let engine = py.allow_threads(default_engine)?;
-    let raw = py
-        .allow_threads(|| run_ocr_batch(engine, raws, opts, batch_size))
-        .map_err(PyRuntimeError::new_err)?;
-    raw.into_iter().map(|r| build_dict(py, r)).collect()
+    // method's contract (an invalid colorspace must never be silently
+    // accepted); batch_size is checked first. The shared helper resolves the
+    // default engine lazily, so an empty/invalid call builds nothing.
+    let batch_size = parse_batch_size(batch_size)?;
+    let cs = colorspace_arg(colorspace)?;
+    ocr_batch_shared(
+        py,
+        &images,
+        batch_size,
+        pre_opts(resize, denoise, deskew, binarize),
+        cs,
+        auto_orient,
+        || {
+            let engine = py.allow_threads(default_engine)?;
+            Ok(&engine.inner)
+        },
+    )
 }
 
 /// OCR encoded image bytes or a uint8 numpy array using a shared default engine.
@@ -490,18 +536,11 @@ pub(crate) fn py_ocr<'py>(
     colorspace: &str,
     auto_orient: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
-    let opts = preprocess::PreOpts {
-        resize,
-        denoise,
-        deskew,
-        binarize,
-    };
-    let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
+    let cs = colorspace_arg(colorspace)?;
+    let opts = pre_opts(resize, denoise, deskew, binarize);
+    let raw = extract_one(image, cs, auto_orient)?;
     let engine = py.allow_threads(default_engine)?;
-    let out = py
-        .allow_threads(|| run_ocr(engine, raw, opts))
-        .map_err(PyRuntimeError::new_err)?;
+    let out = run_released(py, || run_ocr(&engine.inner, raw, opts))?;
     build_dict(py, out)
 }
 
@@ -517,20 +556,11 @@ pub(crate) fn py_ocr_base64<'py>(
     binarize: bool,
     auto_orient: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let bytes = py
-        .allow_threads(|| base64::engine::general_purpose::STANDARD.decode(image_base64.as_bytes()))
-        .map_err(|e| PyValueError::new_err(format!("invalid base64: {e}")))?;
-    let opts = preprocess::PreOpts {
-        resize,
-        denoise,
-        deskew,
-        binarize,
-    };
+    let bytes = decode_base64(py, image_base64)?;
+    let opts = pre_opts(resize, denoise, deskew, binarize);
     let engine = py.allow_threads(default_engine)?;
     let raw = RawInput::Owned(bytes, auto_orient);
-    let out = py
-        .allow_threads(|| run_ocr(engine, raw, opts))
-        .map_err(PyRuntimeError::new_err)?;
+    let out = run_released(py, || run_ocr(&engine.inner, raw, opts))?;
     build_dict(py, out)
 }
 
@@ -554,19 +584,13 @@ pub(crate) fn py_prepare<'py>(
     return_array: bool,
     auto_orient: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let cs = parse_colorspace(colorspace).map_err(PyValueError::new_err)?;
-    let opts = preprocess::PreOpts {
-        resize,
-        denoise,
-        deskew,
-        binarize,
-    };
-    let raw = extract_input(image, cs, auto_orient).map_err(PyValueError::new_err)?;
-    let out = py
-        .allow_threads(|| prepare_raw(raw, opts, return_array))
-        .map_err(PyRuntimeError::new_err)?;
-    match out {
-        Prepared::Bytes(bytes) => Ok(PyBytes::new(py, &bytes).into_any()),
-        Prepared::Pixels(img) => Ok(image_to_pyarray(py, img)?.into_any()),
-    }
+    let cs = colorspace_arg(colorspace)?;
+    let opts = pre_opts(resize, denoise, deskew, binarize);
+    let raw = extract_one(image, cs, auto_orient)?;
+    // Preprocessing-only: run on the shared CPU-budget pool, never through
+    // the default engine (which would resolve/download models for this call).
+    let out = run_released(py, || {
+        prepare_pool()?.install(|| prepare_raw(raw, opts, return_array))
+    })?;
+    prepared_to_py(py, out)
 }
