@@ -1,7 +1,8 @@
 # Install
 
-readrs is published as prebuilt wheels on GitHub. There are no PyPI releases.
-Each release attaches the wheels. The model weights live in a separate pinned
+readrs is published on PyPI as two distributions, `readrs` (ONNX Runtime) and
+`readrs-openvino` (OpenVINO), with prebuilt wheels and an sdist. Each GitHub
+release also attaches the wheels. The model weights live in a separate pinned
 release, `models-v1`, and download on first use. `models-v1` is immutable; see
 [Models release policy](#models-release-policy).
 
@@ -40,12 +41,17 @@ first. This has not been checked on a clean Windows machine in this repository;
 treat the Windows OV wheel as needing that prerequisite until a clean-machine
 result is recorded.
 
-## Install a release
+## Install
 
-1. Open the [releases page](https://github.com/phruut/readrs/releases).
-2. Pick a release and the wheel for your platform and runtime.
-3. Copy the file URL. Release assets are version-pinned and stay in place.
-4. Install it:
+```bash
+pip install readrs
+# or the OpenVINO backend:
+pip install readrs-openvino
+```
+
+`uv pip install` works too. The wheels are version-pinned on PyPI; prebuilt
+wheels are also attached to the [releases page](https://github.com/phruut/readrs/releases)
+if you prefer a file:
 
 ```bash
 uv pip install <wheel-file>

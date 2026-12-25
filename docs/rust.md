@@ -8,13 +8,14 @@ engine behind a PyO3 binding; neither requires Python packages for inference.
 The crate requires Rust 1.92 or newer (`ort`/`ort-sys` 2.0.0-rc.15 require
 it; `src/api.rs` also uses `slice::as_chunks`).
 
-The crate is not published on crates.io yet (`2.0.0` was the first Rust
-release; nothing since has changed that). Add the repository as a git
-dependency pinned to the current release tag, or as a path dependency:
+The crate is published on crates.io. Add it with `cargo add readrs` or in
+`Cargo.toml`:
 
 ```toml
-readrs = { git = "https://github.com/phruut/readrs", tag = "v2.1.0" }
+readrs = "2.1.0"
 ```
+
+Or use a path dependency from a checkout.
 
 Or run the example from a checkout:
 

@@ -33,11 +33,16 @@ OpenCV, PaddlePaddle, or Python inference dependency.
 
 ### Rust
 
-readrs is not on crates.io yet. Add it as a git dependency pinned to the
-current release tag:
+Install from crates.io:
+
+```bash
+cargo add readrs
+```
+
+Or add it to `Cargo.toml`:
 
 ```toml
-readrs = { git = "https://github.com/phruut/readrs", tag = "v2.1.0" }
+readrs = "2.1.0"
 ```
 
 ONNX Runtime is the default feature. Unless `model_dir` or `READRS_MODEL_DIR`
@@ -46,24 +51,34 @@ model once. The crate API is documented in [docs/rust.md](docs/rust.md).
 
 ### Python
 
-readrs is not on PyPI. Install a wheel from the
-[releases page](https://github.com/phruut/readrs/releases):
+Install from PyPI:
 
 ```bash
-uv pip install <wheel-file>
+uv pip install readrs
 # or
-pip install <wheel-file>
+pip install readrs
 ```
 
-| wheel | runtime | download |
-|---|---|---|
-| `readrs-<version>-...whl` | ONNX Runtime | about 9 MB |
-| `readrs_openvino-<version>-...whl` | OpenVINO | about 20 MB (65 MB installed) |
+For the OpenVINO backend, install the separate `readrs-openvino` distribution
+instead:
 
-Both wheels bundle their runtime; neither pulls `onnxruntime` or `openvino`
-from Python. The ONNX Runtime wheel is the default. The OpenVINO wheel is
-optional and not faster on every CPU. The platform matrix, glibc floors, and
-the measured comparison are in [docs/install.md](docs/install.md).
+```bash
+uv pip install readrs-openvino
+# or
+pip install readrs-openvino
+```
+
+| distribution | runtime | download |
+|---|---|---|
+| `readrs` | ONNX Runtime | about 9 MB |
+| `readrs-openvino` | OpenVINO | about 20 MB (65 MB installed) |
+
+Prebuilt wheels are also attached to each
+[GitHub release](https://github.com/phruut/readrs/releases). Both wheels bundle
+their runtime; neither pulls `onnxruntime` or `openvino` from Python. The ONNX
+Runtime wheel is the default. The OpenVINO wheel is optional and not faster on
+every CPU. The platform matrix, glibc floors, and the measured comparison are
+in [docs/install.md](docs/install.md).
 
 Both wheels ship the same `readrs` package and overwrite each other's
 extension, so install one per environment and uninstall one before installing
